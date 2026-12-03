@@ -5,19 +5,27 @@ SOXSUSDT 5m「創 4 小時高點後 + 同時跌破 MA25 & MA30」起跌點狙擊
 專注單一標的：SOXSUSDT (Binance 3倍做空半導體永續合約，不加 3 日線濾網、規則極簡)
 
 核心策略邏輯：
-  1. 【美股正盤時段】：嚴格限定週一～週五美股現金正盤 (美東 ET 09:30 ~ 16:00，自動處理夏/冬令時)，
+  1. 【美股正盤時段】：嚴格限定美股現金正盤 (美東 ET 09:30 ~ 16:00，自動處理夏/冬令時)，
      徹底過濾亞洲盤與週末缺乏現貨報價的無量假破線。
+     另外排除 NYSE 休市日 (感恩節、勞動節…)，半天市 (如感恩節隔天) 只在 13:00 ET 收盤前找訊號。
   2. 【起跌觸發條件】：過去 15 根 5m K (75 分鐘) 內創下 4 小時新高，且高點距離綠線 MA(60) >= 5.0 倍
      5m ATR(14)；接著出現實體下跌黑 K 同時收盤跌破 MA(25) 與 MA(30)，且短線 MA(7) 下彎。
-  3. 【純結構前高停損 + 50/50 動態 ATR 止盈】：
+  3. 【實盤化進場】：訊號 K 收盤確認後，以「下一根 K 開盤價」市價進場 (預設；可用 --entry close 切回舊版)。
+  4. 【純結構前高停損 + 50/50 動態 ATR 止盈】：
      - 初始停損：直接設在剛創下的 4H 高點上方一點點 (4H前高 + 0.2*ATR)，不被進場小反抽洗出場
      - 前 50% 倉位 (TP1)：順向跌達 2.5 倍 ATR 立刻落袋，次根 K 起將尾倉防守移至進場價 + 0.2*ATR
      - 後 50% 尾倉 (TP2)：順向跌達 3.75 倍 ATR 後收盤站回青線 MA(14) 鎖利，或達 6.0 倍 ATR 止盈 (最長持倉 4H)
+     - 若 K 棒開盤直接跳空越過停損，以開盤價成交 (不再假設剛好成交在停損價)
+
+資料完整性：
+  每天的 zip 下載失敗會自動重試；中間任何一天缺資料或 K 棒時間不連續會直接報錯中止，
+  不會再默默跳過 (舊版會因此每次跑出不同結果)。結尾尚未發布的日期會提示並自動截掉。
 
 使用方式：
-  python3 soxs_sniper.py                                  # 預設跑完整 4 個月 (2026-07-23 ~ 2026-11-21)
+  python3 soxs_sniper.py                                  # 預設 2026-07-23 ~ 最新已發布日期
   python3 soxs_sniper.py --start 2026-07-23 --end 2026-11-21 --fee-rt 0.08
   python3 soxs_sniper.py --fee-rt 0.25                    # 3 倍高滑價壓力測試
+  python3 soxs_sniper.py --entry close                    # 舊版：訊號 K 收盤價直接成交 (較理想化)
   python3 soxs_sniper.py --export-json soxs_trades.json
 """
 
@@ -25,6 +33,9 @@ import argparse
 import csv
 import io
 import json
+import sys
+import time
+import urllib.error
 import urllib.request
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
@@ -32,6 +43,7 @@ from datetime import datetime, timedelta, timezone
 
 SYMBOL = "SOXSUSDT"
 TZ_TPE = timezone(timedelta(hours=8))
+BARS_PER_DAY = 288  # 5m K 一天 288 根
 
 CONFIG = {
     "lookback_after_high": 15,          # 創 4H 高點後 15 根 5m K 內 (75 分鐘內)
@@ -44,8 +56,25 @@ CONFIG = {
     "runner_ma14_atr": 3.75,            # 順向跌達 3.75 倍 ATR 後，站回 MA14 移動停利
     "max_hold_bars": 48,                # 最長持倉 48 根 5m K (4 小時)
     "us_open_hm": 930,                  # 美股正盤開盤 09:30 ET
-    "us_close_hm": 1600,                # 美股正盤收盤 16:00 ET
+    "us_close_hm": 1600,                # 美股正盤收盤 16:00 ET (訊號 K 的開盤時間須 < 收盤時間)
+    "entry_mode": "next_open",          # next_open = 訊號 K 收盤確認後，下一根開盤市價進場；close = 舊版訊號 K 收盤價成交
 }
+
+# NYSE 官方休市日與半天市 (13:00 ET 收盤)，來源：NYSE Group 2026/2027 Holiday & Early Closings Calendar
+NYSE_HOLIDAYS = {
+    # 2026
+    "2026-01-01", "2026-01-19", "2026-02-16", "2026-04-03", "2026-05-25",
+    "2026-06-19", "2026-07-03", "2026-09-07", "2026-11-26", "2026-12-25",
+    # 2027
+    "2027-01-01", "2027-01-18", "2027-02-15", "2027-03-26", "2027-05-31",
+    "2027-06-18", "2027-07-05", "2027-09-06", "2027-11-25", "2027-12-24",
+}
+NYSE_EARLY_CLOSE = {
+    "2026-11-27": 1300,
+    "2026-12-24": 1300,
+    "2027-11-26": 1300,
+}
+NYSE_CALENDAR_YEARS = {2026, 2027}
 
 
 def is_us_dst(dt_utc: datetime) -> bool:
@@ -61,8 +90,14 @@ def is_us_dst(dt_utc: datetime) -> bool:
     return dst_start <= dt_utc < dst_end
 
 
-def download_soxs_5m(start_ymd: str, end_ymd: str):
-    """從 Binance Vision 官方歷史資料庫並行下載 SOXSUSDT 5m 永續合約 K 線"""
+def download_soxs_5m(start_ymd: str, end_ymd: str, retries: int = 5):
+    """從 Binance Vision 官方歷史資料庫並行下載 SOXSUSDT 5m 永續合約 K 線
+
+    資料完整性保證：
+      - 每天的 zip 遇到逾時/連線錯誤會自動重試 (指數退避)
+      - 結尾若有「尚未發布」(HTTP 404) 的日期 → 提示並截掉
+      - 中間任何一天缺資料、根數不對、或 K 棒時間不連續 → 直接報錯中止 (絕不默默拼接)
+    """
     start_dt = datetime.strptime(start_ymd, "%Y-%m-%d")
     end_dt = datetime.strptime(end_ymd, "%Y-%m-%d")
     dates = []
@@ -71,38 +106,74 @@ def download_soxs_5m(start_ymd: str, end_ymd: str):
         dates.append(cur.strftime("%Y-%m-%d"))
         cur += timedelta(days=1)
 
-    def fetch_day(d):
-        url = f"https://data.binance.vision/data/futures/um/daily/klines/{SYMBOL}/5m/{SYMBOL}-5m-{d}.zip"
-        try:
-            req = urllib.request.urlopen(url, timeout=12)
-            z = zipfile.ZipFile(io.BytesIO(req.read()))
-            day_rows = []
-            for name in z.namelist():
-                with z.open(name) as f:
-                    reader = csv.reader(io.TextIOWrapper(f))
-                    for r in reader:
-                        if not r or r[0] == "open_time" or not r[0].isdigit():
-                            continue
-                        ts = int(r[0]) // 1000
-                        dt_str = datetime.fromtimestamp(ts, TZ_TPE).strftime("%Y-%m-%d %H:%M")
-                        day_rows.append({
-                            "ts": ts,
-                            "dt": dt_str,
-                            "open": float(r[1]),
-                            "high": float(r[2]),
-                            "low": float(r[3]),
-                            "close": float(r[4]),
-                            "vol": float(r[5]),
-                        })
-            return day_rows
-        except Exception:
-            return []
+    def parse_zip(raw: bytes):
+        z = zipfile.ZipFile(io.BytesIO(raw))
+        day_rows = []
+        for name in z.namelist():
+            with z.open(name) as f:
+                reader = csv.reader(io.TextIOWrapper(f))
+                for r in reader:
+                    if not r or r[0] == "open_time" or not r[0].isdigit():
+                        continue
+                    ts = int(r[0]) // 1000
+                    dt_str = datetime.fromtimestamp(ts, TZ_TPE).strftime("%Y-%m-%d %H:%M")
+                    day_rows.append({
+                        "ts": ts,
+                        "dt": dt_str,
+                        "open": float(r[1]),
+                        "high": float(r[2]),
+                        "low": float(r[3]),
+                        "close": float(r[4]),
+                        "vol": float(r[5]),
+                    })
+        return day_rows
 
-    with ThreadPoolExecutor(max_workers=12) as ex:
+    def fetch_day(d):
+        """回傳 (狀態, rows, 錯誤訊息)；狀態 = ok / not_found / error"""
+        url = f"https://data.binance.vision/data/futures/um/daily/klines/{SYMBOL}/5m/{SYMBOL}-5m-{d}.zip"
+        last_err = ""
+        for attempt in range(retries):
+            try:
+                with urllib.request.urlopen(url, timeout=20) as resp:
+                    raw = resp.read()
+                return ("ok", parse_zip(raw), "")
+            except urllib.error.HTTPError as e:
+                if e.code == 404:
+                    return ("not_found", [], "HTTP 404 (尚未發布或不存在)")
+                last_err = f"HTTP {e.code}"
+            except Exception as e:  # 逾時、連線中斷、zip 損毀…
+                last_err = f"{type(e).__name__}: {e}"
+            time.sleep(min(8.0, 0.8 * (2 ** attempt)))
+        return ("error", [], last_err)
+
+    with ThreadPoolExecutor(max_workers=8) as ex:
         results = list(ex.map(fetch_day, dates))
 
-    rows = [r for day in results for r in day]
+    # 結尾連續 404 的日期 = Binance 還沒發布 → 截掉並提示
+    last_ok = len(dates) - 1
+    while last_ok >= 0 and results[last_ok][0] == "not_found":
+        last_ok -= 1
+    if last_ok < 0:
+        raise SystemExit(f"[資料錯誤] {start_ymd} ~ {end_ymd} 完全沒有可用的 {SYMBOL} 5m 資料")
+    if last_ok < len(dates) - 1:
+        print(f"[提示] {dates[last_ok + 1]} ~ {dates[-1]} 的資料 Binance 尚未發布，回測自動截止於 {dates[last_ok]}",
+              file=sys.stderr)
+
+    problems = []
+    for d, (status, day_rows, err) in zip(dates[:last_ok + 1], results[:last_ok + 1]):
+        if status != "ok":
+            problems.append(f"{d}: {err}")
+        elif len(day_rows) != BARS_PER_DAY:
+            problems.append(f"{d}: 只有 {len(day_rows)} 根 (應為 {BARS_PER_DAY})")
+    if problems:
+        raise SystemExit("[資料錯誤] 以下日期下載失敗或不完整，為避免均線/ATR 被錯誤拼接，回測中止：\n  "
+                         + "\n  ".join(problems) + "\n請稍後重跑。")
+
+    rows = [r for _, day_rows, _ in results[:last_ok + 1] for r in day_rows]
     rows.sort(key=lambda x: x["ts"])
+    gaps = [(rows[i - 1]["dt"], rows[i]["dt"]) for i in range(1, len(rows)) if rows[i]["ts"] - rows[i - 1]["ts"] != 300]
+    if gaps:
+        raise SystemExit(f"[資料錯誤] K 棒時間不連續 ({len(gaps)} 處)，例如：{gaps[:3]}")
     return rows
 
 
@@ -145,6 +216,7 @@ def compute_indicators(rows):
         dt_et = dt_utc + timedelta(hours=offset_h)
         r["et_wd"] = dt_et.weekday()
         r["et_hm"] = dt_et.hour * 100 + dt_et.minute
+        r["et_date"] = dt_et.strftime("%Y-%m-%d")
 
 
 def backtest_soxs(rows: list, backtest_start_dt: str = "2026-07-23 00:00", fee_rt_pct: float = 0.08):
@@ -154,6 +226,13 @@ def backtest_soxs(rows: list, backtest_start_dt: str = "2026-07-23 00:00", fee_r
     last_used_peak_idx = -1
     busy_until_idx = -1
     max_hold = cfg["max_hold_bars"]
+    next_open = cfg.get("entry_mode", "next_open") == "next_open"
+
+    years = {int(r["et_date"][:4]) for r in rows if r["dt"] >= backtest_start_dt}
+    unknown_years = sorted(years - NYSE_CALENDAR_YEARS)
+    if unknown_years:
+        print(f"[警告] NYSE 假日表未涵蓋 {unknown_years} 年，這些年份的休市日/半天市不會被過濾，請更新 NYSE_HOLIDAYS",
+              file=sys.stderr)
 
     for i in range(200, len(rows) - 1):
         if i <= busy_until_idx:
@@ -163,8 +242,11 @@ def backtest_soxs(rows: list, backtest_start_dt: str = "2026-07-23 00:00", fee_r
         if r["dt"] < backtest_start_dt:
             continue
 
-        # 1. 美股正盤時段濾網（週一～週五 美東 09:30 ~ 16:00）
-        if r["et_wd"] > 4 or not (cfg["us_open_hm"] <= r["et_hm"] <= cfg["us_close_hm"]):
+        # 1. 美股正盤時段濾網（週一～週五 美東 09:30 ~ 16:00；排除 NYSE 休市日，半天市 13:00 收盤）
+        if r["et_wd"] > 4 or r["et_date"] in NYSE_HOLIDAYS:
+            continue
+        close_hm = NYSE_EARLY_CLOSE.get(r["et_date"], cfg["us_close_hm"])
+        if not (cfg["us_open_hm"] <= r["et_hm"] < close_hm):
             continue
 
         # 2. 核心觸發：收盤同時跌破 MA25 & MA30（前一根還在之上）+ 實體黑K + MA7 下彎
@@ -208,8 +290,18 @@ def backtest_soxs(rows: list, backtest_start_dt: str = "2026-07-23 00:00", fee_r
 
         # 5. 純結構前高停損 + 50/50 動態 ATR 分批出場
         last_used_peak_idx = peak_idx
-        entry_p = r["close"]
         orig_stop = peak_high + cfg["peak_stop_buf_atr"] * atr
+        if next_open:
+            # 實盤：訊號 K 收盤確認後才下單 → 以下一根 K 的開盤價成交，下一根 K 本身也納入出場判斷
+            entry_idx = i + 1
+            entry_p = rows[entry_idx]["open"]
+            first_k = entry_idx
+            if entry_p >= orig_stop:
+                continue  # 開盤已跳空越過停損，放棄這筆
+        else:
+            entry_idx = i
+            entry_p = r["close"]
+            first_k = i + 1
         tp1_p = entry_p - cfg["tp1_atr"] * atr
         tp2_p = entry_p - cfg["tp2_atr"] * atr
 
@@ -226,7 +318,7 @@ def backtest_soxs(rows: list, backtest_start_dt: str = "2026-07-23 00:00", fee_r
         d1 = ""
         d2 = ""
 
-        for k in range(i + 1, end_k + 1):
+        for k in range(first_k, end_k + 1):
             rk = rows[k]
             fav_atr = (entry_p - rk["low"]) / atr
             if fav_atr > mfe_atr:
@@ -235,7 +327,8 @@ def backtest_soxs(rows: list, backtest_start_dt: str = "2026-07-23 00:00", fee_r
             just_hit_tp1 = False
             if not tp1_done:
                 if rk["high"] >= stop1:
-                    ret1 = (entry_p - stop1) / entry_p * 100.0
+                    fill1 = max(stop1, rk["open"])  # 跳空越過停損 → 開盤價成交
+                    ret1 = (entry_p - fill1) / entry_p * 100.0
                     tp1_done = True
                     d1 = f"停損({ret1:+.1f}%)"
                 elif rk["low"] <= tp1_p:
@@ -247,9 +340,10 @@ def backtest_soxs(rows: list, backtest_start_dt: str = "2026-07-23 00:00", fee_r
 
             if ret2 is None:
                 if rk["high"] >= stop2:
-                    ret2 = (entry_p - stop2) / entry_p * 100.0
+                    fill2 = max(stop2, rk["open"])  # 跳空越過停損 → 開盤價成交
+                    ret2 = (entry_p - fill2) / entry_p * 100.0
                     exit_idx = k
-                    exit_p = stop2
+                    exit_p = fill2
                     d2 = f"尾倉防線({ret2:+.1f}%)" if stop2 < orig_stop else f"尾倉停損({ret2:+.1f}%)"
                 elif rk["low"] <= tp2_p:
                     ret2 = (entry_p - tp2_p) / entry_p * 100.0
@@ -278,7 +372,7 @@ def backtest_soxs(rows: list, backtest_start_dt: str = "2026-07-23 00:00", fee_r
 
         busy_until_idx = exit_idx
         net_ret = 0.5 * ret1 + 0.5 * ret2 - fee_rt_pct
-        f4h_low = min(x["low"] for x in rows[i:min(len(rows), i + 49)])
+        f4h_low = min(x["low"] for x in rows[entry_idx:min(len(rows), i + 49)])
         drop_4h = (entry_p - f4h_low) / entry_p * 100.0
 
         trades.append({
@@ -286,8 +380,11 @@ def backtest_soxs(rows: list, backtest_start_dt: str = "2026-07-23 00:00", fee_r
             "peak_dt": peak_row["dt"],
             "peak_high": round(peak_high, 2),
             "surge_atr": round(surge_in_atr, 1),
+            "atr": round(atr, 4),
             "atr_pct": round(r["atr_pct"], 2),
-            "entry_dt": r["dt"],
+            "signal_dt": r["dt"],
+            "entry_dt": rows[entry_idx]["dt"],
+            "entry_mode": "next_open" if next_open else "close",
             "entry_p": round(entry_p, 2),
             "stop_p": round(orig_stop, 2),
             "tp1_p": round(tp1_p, 2),
@@ -298,6 +395,12 @@ def backtest_soxs(rows: list, backtest_start_dt: str = "2026-07-23 00:00", fee_r
             "exit_p": round(exit_p, 2),
             "net_ret_pct": round(net_ret, 2),
             "reason": f"{d1} + {d2}",
+            # 供儀表板繪圖用的 K 棒索引 (對應 rows)
+            "peak_idx": peak_idx,
+            "signal_idx": i,
+            "entry_idx": entry_idx,
+            "tp1_idx": tp1_idx,
+            "exit_idx": exit_idx,
         })
 
     return trades
@@ -351,7 +454,7 @@ def print_report(trades: list, title: str):
     print(f"{'#':>2} | {'進場時間 (TPE)':<16} | {'進場價':>6} | {'4H高點':>6} | {'前高停損':>6} | {'乖離':>6} | {'4H最大跌':>7} | {'淨損益':>7} | {'動態分批出場明細'}")
     print("-" * 118)
     for idx, t in enumerate(trades, 1):
-        star = " ★10/31截圖" if t["entry_dt"].startswith("2026-10-31 03:") else ""
+        star = " ★10/31截圖" if t.get("signal_dt", t["entry_dt"]).startswith("2026-10-31 03:") else ""
         print(
             f"{idx:>2} | {t['entry_dt']:<16} | {t['entry_p']:>6.2f} | "
             f"{t['peak_high']:>6.2f} | {t['stop_p']:>6.2f} | {t['surge_atr']:>4.1f}AT | "
@@ -360,21 +463,32 @@ def print_report(trades: list, title: str):
     print("=" * 118)
 
 
+def run_backtest(start: str, end: str, fee_rt: float = 0.08, entry_mode: str = "next_open"):
+    """下載 + 計算指標 + 回測，回傳 (rows, trades, 實際資料最後日期 YYYY-MM-DD)"""
+    CONFIG["entry_mode"] = entry_mode
+    warmup_start = (datetime.strptime(start, "%Y-%m-%d") - timedelta(days=3)).strftime("%Y-%m-%d")
+    print(f"正在從 Binance 下載 {SYMBOL} 5m 歷史 K 線 ({warmup_start} ~ {end})...")
+    rows = download_soxs_5m(warmup_start, end)
+    compute_indicators(rows)
+    trades = backtest_soxs(rows, backtest_start_dt=f"{start} 00:00", fee_rt_pct=fee_rt)
+    last_day = datetime.fromtimestamp(rows[-1]["ts"], timezone.utc).strftime("%Y-%m-%d")
+    return rows, trades, last_day
+
+
 def main():
+    yesterday_utc = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%d")
     parser = argparse.ArgumentParser(description="SOXSUSDT 5m 起跌點狙擊 (無 3 日線極簡穩健版)")
     parser.add_argument("--start", default="2026-07-23", help="正式回測起始日 (YYYY-MM-DD)")
-    parser.add_argument("--end", default="2026-11-21", help="正式回測結束日 (YYYY-MM-DD)")
+    parser.add_argument("--end", default=yesterday_utc, help="正式回測結束日 (YYYY-MM-DD，預設 = 昨天 UTC，未發布的日期自動截掉)")
     parser.add_argument("--fee-rt", type=float, default=0.08, help="來回手續費+滑價總成本 %% (預設 0.08%%)")
+    parser.add_argument("--entry", choices=["next_open", "close"], default="next_open",
+                        help="進場方式：next_open = 訊號 K 收盤後下一根開盤進場 (預設，實盤可行)；close = 訊號 K 收盤價成交 (舊版，較理想化)")
     parser.add_argument("--export-json", default="", help="匯出交易明細 JSON 路徑")
     args = parser.parse_args()
 
-    warmup_start = (datetime.strptime(args.start, "%Y-%m-%d") - timedelta(days=3)).strftime("%Y-%m-%d")
-    print(f"正在從 Binance 下載 {SYMBOL} 5m 歷史 K 線 ({warmup_start} ~ {args.end})...")
-    rows = download_soxs_5m(warmup_start, args.end)
-    compute_indicators(rows)
-    trades = backtest_soxs(rows, backtest_start_dt=f"{args.start} 00:00", fee_rt_pct=args.fee_rt)
-
-    print_report(trades, f"SOXSUSDT 5m 起跌點狙擊 (無 3 日線極簡穩健版｜{args.start} ~ {args.end}｜成本 {args.fee_rt:.2f}%)")
+    rows, trades, last_day = run_backtest(args.start, args.end, args.fee_rt, args.entry)
+    entry_label = "次根開盤進場" if args.entry == "next_open" else "訊號K收盤進場"
+    print_report(trades, f"SOXSUSDT 5m 起跌點狙擊 (無 3 日線極簡穩健版｜{args.start} ~ {last_day}｜{entry_label}｜成本 {args.fee_rt:.2f}%)")
 
     if args.export_json:
         with open(args.export_json, "w", encoding="utf-8") as f:
