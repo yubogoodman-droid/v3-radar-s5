@@ -47,11 +47,16 @@ def pack_trades(rows, trades):
             "e_full": t["entry_dt"],
             "e_p": t["entry_p"],
             "sl_p": t["stop_p"],
+            "sl_pct": t["stop_dist_pct"],
+            "sl_hit": t["sl_hit"],
+            "fund": t["funding_pct"],
+            "wt": t["rec_weight"],
             "tp1_p": t["tp1_p"],
             "tp1_i": (t["tp1_idx"] - lo) if t["tp1_idx"] >= 0 else -1,
             "x_dt": t["exit_dt"][5:],
             "x_p": t["exit_p"],
             "net": t["net_ret_pct"],
+            "s_net": t["sized_net_ret_pct"],
             "eq": round(eq, 2),
             "d4": t["drop_4h_pct"],
             "rsn": t["reason"],
@@ -70,11 +75,12 @@ def main():
     ap = argparse.ArgumentParser(description="重新產生 soxs-sniper.html 儀表板資料")
     ap.add_argument("--start", default="2026-07-23")
     ap.add_argument("--end", default=yesterday_utc)
-    ap.add_argument("--fee-rt", type=float, default=0.08)
+    ap.add_argument("--fee-rt", type=float, default=0.10)
+    ap.add_argument("--no-cache", action="store_true")
     args = ap.parse_args()
 
-    rows, trades, last_day = S.run_backtest(args.start, args.end, args.fee_rt, "next_open")
-    S.print_report(trades, f"儀表板資料｜{args.start} ~ {last_day}｜次根開盤進場｜成本 {args.fee_rt:.2f}%")
+    rows, trades, last_day = S.run_backtest(args.start, args.end, args.fee_rt, "next_open", use_cache=not args.no_cache)
+    S.print_report(trades, f"儀表板資料｜{args.start} ~ {last_day}｜次根開盤進場｜成本 {args.fee_rt:.2f}%+費率")
 
     packed = pack_trades(rows, trades)
     meta = {

@@ -10,21 +10,24 @@ SOXSUSDT 5m「創 4 小時高點後 + 同時跌破 MA25 & MA30」起跌點狙擊
      另外排除 NYSE 休市日 (感恩節、勞動節…)，半天市 (如感恩節隔天) 只在 13:00 ET 收盤前找訊號。
   2. 【起跌觸發條件】：過去 15 根 5m K (75 分鐘) 內創下 4 小時新高，且高點距離綠線 MA(60) >= 5.0 倍
      5m ATR(14)；接著出現實體下跌黑 K 同時收盤跌破 MA(25) 與 MA(30)，且短線 MA(7) 下彎。
+     若破線當下 6 條均線仍呈完美多頭排列 (MA7>14>25>30>60>99)，要求高點離 MA(25) >= 3.5 倍
+     去極值 ATR(14)，避開穩健緩漲多頭通道。
   3. 【實盤化進場】：訊號 K 收盤確認後，以「下一根 K 開盤價」市價進場 (預設；可用 --entry close 切回舊版)。
   4. 【純結構前高停損 + 50/50 動態 ATR 止盈】：
      - 初始停損：直接設在剛創下的 4H 高點上方一點點 (4H前高 + 0.2*ATR)，不被進場小反抽洗出場
-     - 前 50% 倉位 (TP1)：順向跌達 2.5 倍 ATR 立刻落袋，次根 K 起將尾倉防守移至進場價 + 0.2*ATR
-     - 後 50% 尾倉 (TP2)：順向跌達 3.75 倍 ATR 後收盤站回青線 MA(14) 鎖利，或達 6.0 倍 ATR 止盈 (最長持倉 4H)
-     - 若 K 棒開盤直接跳空越過停損，以開盤價成交 (不再假設剛好成交在停損價)
+     - 前 50% 倉位 (TP1)：順向跌達 2.5 倍 ATR 立刻落袋，次根 K 起將尾倉防守移至進場價 (真正保本)
+     - 後 50% 尾倉 (TP2)：TP1 達標後，只要收盤站回青線 MA(14) 立即鎖利，或達 6.0 倍 ATR 止盈 (最長持倉 4H)
+     - 若 K 棒開盤直接跳空越過停損，以開盤價成交；同時納入歷史資金費率與雙邊 Taker 手續費 (預設 0.10%)
 
-資料完整性：
-  每天的 zip 下載失敗會自動重試；中間任何一天缺資料或 K 棒時間不連續會直接報錯中止，
-  不會再默默跳過 (舊版會因此每次跑出不同結果)。結尾尚未發布的日期會提示並自動截掉。
+資料完整性與快取：
+  - 歷史整月優先抓 Binance Vision 月包，當月/缺失月份抓日包並快取至 .cache/，冷啟動僅數秒、熱重跑 < 1 秒
+  - 支援上市首日 (2026-07-16，179 根 5m K) 暖機；中間任一天缺漏或時間不連續皆報錯中止
 
 使用方式：
-  python3 soxs_sniper.py                                  # 預設 2026-07-23 ~ 最新已發布日期
-  python3 soxs_sniper.py --start 2026-07-23 --end 2026-11-21 --fee-rt 0.08
-  python3 soxs_sniper.py --fee-rt 0.25                    # 3 倍高滑價壓力測試
+  python3 soxs_sniper.py                                  # 預設 2026-07-23 ~ 最新已發布日期 (成本 0.10%)
+  python3 soxs_sniper.py --max-risk-pct 3.5               # 啟用「以損定倉」：單筆最大停損風險壓在 3.5%
+  python3 soxs_sniper.py --fee-rt 0.25                    # 高滑價壓力測試
+  python3 soxs_sniper.py --no-cache                       # 略過本地快取強制重新下載
   python3 soxs_sniper.py --entry close                    # 舊版：訊號 K 收盤價直接成交 (較理想化)
   python3 soxs_sniper.py --export-json soxs_trades.json
 """
@@ -38,26 +41,30 @@ import time
 import urllib.error
 import urllib.request
 import zipfile
+from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 SYMBOL = "SOXSUSDT"
 TZ_TPE = timezone(timedelta(hours=8))
-BARS_PER_DAY = 288  # 5m K 一天 288 根
+BARS_PER_DAY = 288        # 5m K 完整一天 288 根
+LISTING_DATE = "2026-07-16"
+LISTING_BARS = 179        # SOXSUSDT 上市首日 09:05~23:55 UTC 共 179 根
+CACHE_DIR = Path(__file__).resolve().parent / ".cache"
 
 CONFIG = {
     "lookback_after_high": 15,          # 創 4H 高點後 15 根 5m K 內 (75 分鐘內)
     "min_surge_atr": 5.0,               # 4H 高點離綠線 MA(60) >= 5.0 倍 ATR(14)
-    "min_parabolic_over_ma25_pct": 2.8, # 若進場時 6 條均線仍呈完美多頭排列 (MA7>14>25>30>60>99)，要求高點離 MA25 至少急拉 >= 2.8%，否則視為「緩步推升的漂亮多頭排列」不逆勢空！
+    "min_parabolic_over_ma25_atr": 3.5, # 若進場時 6 條均線仍呈完美多頭排列 (MA7>14>25>30>60>99)，要求高點離 MA25 >= 3.5 倍去極值 ATR(14)，否則視為緩漲多頭通道不逆勢空
     "peak_stop_buf_atr": 0.2,           # 純結構前高停損：4H 前高 + 0.2 倍 ATR
-    "tp1_atr": 2.5,                     # 前 50% 倉位止盈目標：2.5 倍 ATR
+    "tp1_atr": 2.5,                     # 前 50% 倉位止盈目標：2.5 倍 ATR（達標後尾倉移至保本價，且站回 MA14 即鎖利）
     "tp2_atr": 6.0,                     # 後 50% 尾倉止盈目標：6.0 倍 ATR
-    "runner_be_buf_atr": 0.2,           # TP1 觸發後，尾倉防守移至進場價 + 0.2 倍 ATR
-    "runner_ma14_atr": 3.75,            # 順向跌達 3.75 倍 ATR 後，站回 MA14 移動停利
     "max_hold_bars": 48,                # 最長持倉 48 根 5m K (4 小時)
     "us_open_hm": 930,                  # 美股正盤開盤 09:30 ET
-    "us_close_hm": 1600,                # 美股正盤收盤 16:00 ET (訊號 K 的開盤時間須 < 收盤時間)
+    "us_close_hm": 1600,                # 美股正盤收盤 16:00 ET (訊號 K 開盤時間須 < 收盤時間)
     "entry_mode": "next_open",          # next_open = 訊號 K 收盤確認後，下一根開盤市價進場；close = 舊版訊號 K 收盤價成交
+    "ref_max_risk_pct": 3.5,            # 參考「以損定倉」單筆最大停損風險上限 % (供倉位權重建議與報表對照)
 }
 
 # NYSE 官方休市日與半天市 (13:00 ET 收盤)，來源：NYSE Group 2026/2027 Holiday & Early Closings Calendar
@@ -90,14 +97,65 @@ def is_us_dst(dt_utc: datetime) -> bool:
     return dst_start <= dt_utc < dst_end
 
 
-def download_soxs_5m(start_ymd: str, end_ymd: str, retries: int = 5):
-    """從 Binance Vision 官方歷史資料庫並行下載 SOXSUSDT 5m 永續合約 K 線
+def _fetch_url_bytes(url: str, retries: int = 5):
+    """下載二進位檔案並自動重試；回傳 (status, raw_bytes, err_msg)"""
+    last_err = ""
+    for attempt in range(retries):
+        try:
+            with urllib.request.urlopen(url, timeout=20) as resp:
+                return ("ok", resp.read(), "")
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                return ("not_found", b"", "HTTP 404 (尚未發布或不存在)")
+            last_err = f"HTTP {e.code}"
+        except Exception as e:
+            last_err = f"{type(e).__name__}: {e}"
+        time.sleep(min(8.0, 0.8 * (2 ** attempt)))
+    return ("error", b"", last_err)
+
+
+def _expected_bars(ymd: str) -> int:
+    return LISTING_BARS if ymd == LISTING_DATE else BARS_PER_DAY
+
+
+def _parse_kline_zip(raw: bytes):
+    z = zipfile.ZipFile(io.BytesIO(raw))
+    rows = []
+    for name in z.namelist():
+        with z.open(name) as f:
+            reader = csv.reader(io.TextIOWrapper(f))
+            for r in reader:
+                if not r or r[0] == "open_time" or not r[0].isdigit():
+                    continue
+                ts = int(r[0]) // 1000
+                dt_str = datetime.fromtimestamp(ts, TZ_TPE).strftime("%Y-%m-%d %H:%M")
+                rows.append({
+                    "ts": ts,
+                    "dt": dt_str,
+                    "open": float(r[1]),
+                    "high": float(r[2]),
+                    "low": float(r[3]),
+                    "close": float(r[4]),
+                    "vol": float(r[5]),
+                })
+    return rows
+
+
+def download_soxs_5m(start_ymd: str, end_ymd: str, retries: int = 5, use_cache: bool = True):
+    """從 Binance Vision 官方歷史資料庫下載 SOXSUSDT 5m 永續合約 K 線 (月包優先 + 日包補充 + 本地快取)
 
     資料完整性保證：
-      - 每天的 zip 遇到逾時/連線錯誤會自動重試 (指數退避)
+      - 已結束月份優先抓取月包並快取至 .cache/，當月或尚未出月包則併行抓取日包
+      - 自動辨識上市首日 (2026-07-16 共 179 根)，暖機日期若早於上市日會自動對齊
       - 結尾若有「尚未發布」(HTTP 404) 的日期 → 提示並截掉
       - 中間任何一天缺資料、根數不對、或 K 棒時間不連續 → 直接報錯中止 (絕不默默拼接)
     """
+    if end_ymd < LISTING_DATE:
+        raise SystemExit(f"[資料錯誤] {SYMBOL} 於 {LISTING_DATE} 上市，{start_ymd} ~ {end_ymd} 無資料")
+    if start_ymd < LISTING_DATE:
+        print(f"[提示] {SYMBOL} 於 {LISTING_DATE} 上市，暖機起點自動對齊 {LISTING_DATE}", file=sys.stderr)
+        start_ymd = LISTING_DATE
+
     start_dt = datetime.strptime(start_ymd, "%Y-%m-%d")
     end_dt = datetime.strptime(end_ymd, "%Y-%m-%d")
     dates = []
@@ -106,70 +164,122 @@ def download_soxs_5m(start_ymd: str, end_ymd: str, retries: int = 5):
         dates.append(cur.strftime("%Y-%m-%d"))
         cur += timedelta(days=1)
 
-    def parse_zip(raw: bytes):
-        z = zipfile.ZipFile(io.BytesIO(raw))
-        day_rows = []
-        for name in z.namelist():
-            with z.open(name) as f:
-                reader = csv.reader(io.TextIOWrapper(f))
-                for r in reader:
-                    if not r or r[0] == "open_time" or not r[0].isdigit():
-                        continue
-                    ts = int(r[0]) // 1000
-                    dt_str = datetime.fromtimestamp(ts, TZ_TPE).strftime("%Y-%m-%d %H:%M")
-                    day_rows.append({
-                        "ts": ts,
-                        "dt": dt_str,
-                        "open": float(r[1]),
-                        "high": float(r[2]),
-                        "low": float(r[3]),
-                        "close": float(r[4]),
-                        "vol": float(r[5]),
-                    })
-        return day_rows
+    if use_cache:
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+
+    current_utc_ym = datetime.now(timezone.utc).strftime("%Y-%m")
+    by_ym = defaultdict(list)
+    for d in dates:
+        by_ym[d[:7]].append(d)
+
+    verified_days = {}
+    daily_dates = []
+
+    def verify_month_bytes(raw: bytes, ym: str, m_dates: list):
+        parsed = _parse_kline_zip(raw)
+        by_day = defaultdict(list)
+        for row in parsed:
+            utc_d = datetime.fromtimestamp(row["ts"], timezone.utc).strftime("%Y-%m-%d")
+            by_day[utc_d].append(row)
+        for ud, urows in by_day.items():
+            if ud[:7] == ym and ud >= LISTING_DATE and len(urows) != _expected_bars(ud):
+                return None
+        for d in m_dates:
+            if len(by_day.get(d, [])) != _expected_bars(d):
+                return None
+        return by_day
+
+    for ym in sorted(by_ym):
+        m_dates = by_ym[ym]
+        if ym < current_utc_ym:
+            cache_file = CACHE_DIR / f"{SYMBOL}-5m-{ym}.zip"
+            resolved = False
+            if use_cache and cache_file.exists():
+                try:
+                    by_day = verify_month_bytes(cache_file.read_bytes(), ym, m_dates)
+                    if by_day is not None:
+                        for d in m_dates:
+                            verified_days[d] = by_day[d]
+                        resolved = True
+                    else:
+                        cache_file.unlink(missing_ok=True)
+                except Exception:
+                    cache_file.unlink(missing_ok=True)
+            if resolved:
+                continue
+
+            url = f"https://data.binance.vision/data/futures/um/monthly/klines/{SYMBOL}/5m/{SYMBOL}-5m-{ym}.zip"
+            status, raw, _ = _fetch_url_bytes(url, retries=min(retries, 3))
+            if status == "ok":
+                try:
+                    by_day = verify_month_bytes(raw, ym, m_dates)
+                    if by_day is not None:
+                        if use_cache:
+                            cache_file.write_bytes(raw)
+                        for d in m_dates:
+                            verified_days[d] = by_day[d]
+                        resolved = True
+                except Exception:
+                    pass
+            if not resolved:
+                daily_dates.extend(m_dates)
+        else:
+            daily_dates.extend(m_dates)
+
+    daily_dates.sort()
 
     def fetch_day(d):
-        """回傳 (狀態, rows, 錯誤訊息)；狀態 = ok / not_found / error"""
-        url = f"https://data.binance.vision/data/futures/um/daily/klines/{SYMBOL}/5m/{SYMBOL}-5m-{d}.zip"
-        last_err = ""
-        for attempt in range(retries):
+        exp = _expected_bars(d)
+        cache_file = CACHE_DIR / f"{SYMBOL}-5m-{d}.zip"
+        if use_cache and cache_file.exists():
             try:
-                with urllib.request.urlopen(url, timeout=20) as resp:
-                    raw = resp.read()
-                return ("ok", parse_zip(raw), "")
-            except urllib.error.HTTPError as e:
-                if e.code == 404:
-                    return ("not_found", [], "HTTP 404 (尚未發布或不存在)")
-                last_err = f"HTTP {e.code}"
-            except Exception as e:  # 逾時、連線中斷、zip 損毀…
-                last_err = f"{type(e).__name__}: {e}"
-            time.sleep(min(8.0, 0.8 * (2 ** attempt)))
-        return ("error", [], last_err)
+                day_rows = _parse_kline_zip(cache_file.read_bytes())
+                if len(day_rows) == exp:
+                    return ("ok", day_rows, "")
+                cache_file.unlink(missing_ok=True)
+            except Exception:
+                cache_file.unlink(missing_ok=True)
 
-    with ThreadPoolExecutor(max_workers=8) as ex:
-        results = list(ex.map(fetch_day, dates))
-
-    # 結尾連續 404 的日期 = Binance 還沒發布 → 截掉並提示
-    last_ok = len(dates) - 1
-    while last_ok >= 0 and results[last_ok][0] == "not_found":
-        last_ok -= 1
-    if last_ok < 0:
-        raise SystemExit(f"[資料錯誤] {start_ymd} ~ {end_ymd} 完全沒有可用的 {SYMBOL} 5m 資料")
-    if last_ok < len(dates) - 1:
-        print(f"[提示] {dates[last_ok + 1]} ~ {dates[-1]} 的資料 Binance 尚未發布，回測自動截止於 {dates[last_ok]}",
-              file=sys.stderr)
-
-    problems = []
-    for d, (status, day_rows, err) in zip(dates[:last_ok + 1], results[:last_ok + 1]):
+        url = f"https://data.binance.vision/data/futures/um/daily/klines/{SYMBOL}/5m/{SYMBOL}-5m-{d}.zip"
+        status, raw, err = _fetch_url_bytes(url, retries=retries)
         if status != "ok":
-            problems.append(f"{d}: {err}")
-        elif len(day_rows) != BARS_PER_DAY:
-            problems.append(f"{d}: 只有 {len(day_rows)} 根 (應為 {BARS_PER_DAY})")
-    if problems:
-        raise SystemExit("[資料錯誤] 以下日期下載失敗或不完整，為避免均線/ATR 被錯誤拼接，回測中止：\n  "
-                         + "\n  ".join(problems) + "\n請稍後重跑。")
+            return (status, [], err)
+        try:
+            day_rows = _parse_kline_zip(raw)
+        except Exception as e:
+            return ("error", [], f"{type(e).__name__}: {e}")
+        if len(day_rows) != exp:
+            return ("error", [], f"只有 {len(day_rows)} 根 (應為 {exp})")
+        if use_cache:
+            cache_file.write_bytes(raw)
+        return ("ok", day_rows, "")
 
-    rows = [r for _, day_rows, _ in results[:last_ok + 1] for r in day_rows]
+    if daily_dates:
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            results = list(ex.map(fetch_day, daily_dates))
+
+        last_ok = len(daily_dates) - 1
+        while last_ok >= 0 and results[last_ok][0] == "not_found":
+            last_ok -= 1
+
+        if last_ok < 0 and not verified_days:
+            raise SystemExit(f"[資料錯誤] {start_ymd} ~ {end_ymd} 完全沒有可用的 {SYMBOL} 5m 資料")
+        if last_ok < len(daily_dates) - 1:
+            cutoff_day = daily_dates[last_ok] if last_ok >= 0 else max(verified_days)
+            print(f"[提示] {daily_dates[last_ok + 1]} ~ {daily_dates[-1]} 的資料 Binance 尚未發布，回測自動截止於 {cutoff_day}",
+                  file=sys.stderr)
+
+        problems = []
+        for d, (status, day_rows, err) in zip(daily_dates[:last_ok + 1], results[:last_ok + 1]):
+            if status != "ok":
+                problems.append(f"{d}: {err}")
+            else:
+                verified_days[d] = day_rows
+        if problems:
+            raise SystemExit("[資料錯誤] 以下日期下載失敗或不完整，為避免均線/ATR 被錯誤拼接，回測中止：\n  "
+                             + "\n  ".join(problems) + "\n請稍後重跑。")
+
+    rows = [r for d in sorted(verified_days) for r in verified_days[d]]
     rows.sort(key=lambda x: x["ts"])
     gaps = [(rows[i - 1]["dt"], rows[i]["dt"]) for i in range(1, len(rows)) if rows[i]["ts"] - rows[i - 1]["ts"] != 300]
     if gaps:
@@ -177,8 +287,60 @@ def download_soxs_5m(start_ymd: str, end_ymd: str, retries: int = 5):
     return rows
 
 
+def download_soxs_funding(start_ymd: str, end_ymd: str, retries: int = 4, use_cache: bool = True) -> dict:
+    """下載 Binance Vision 月度資金費率紀錄；回傳 {結算分鐘級UTC_ts: fundingRate百分比}"""
+    if use_cache:
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    current_utc_ym = datetime.now(timezone.utc).strftime("%Y-%m")
+    y, m = int(start_ymd[:4]), int(start_ymd[5:7])
+    ey, em = int(end_ymd[:4]), int(end_ymd[5:7])
+    months = []
+    while (y, m) <= (ey, em):
+        months.append(f"{y:04d}-{m:02d}")
+        m += 1
+        if m == 13:
+            y += 1
+            m = 1
+
+    fund_map = {}
+    for ym in months:
+        cache_file = CACHE_DIR / f"{SYMBOL}-fundingRate-{ym}.zip"
+        raw = None
+        if use_cache and ym < current_utc_ym and cache_file.exists():
+            raw = cache_file.read_bytes()
+        else:
+            url = f"https://data.binance.vision/data/futures/um/monthly/fundingRate/{SYMBOL}/{SYMBOL}-fundingRate-{ym}.zip"
+            status, dl_raw, err = _fetch_url_bytes(url, retries=retries)
+            if status == "not_found":
+                continue  # 當月尚未出月包屬正常現象
+            if status != "ok":
+                print(f"[警告] {ym} 資金費率下載失敗 ({err})，該月資金費率暫以 0 計", file=sys.stderr)
+                continue
+            raw = dl_raw
+            if use_cache and ym < current_utc_ym:
+                try:
+                    zipfile.ZipFile(io.BytesIO(raw)).testzip()
+                    cache_file.write_bytes(raw)
+                except Exception:
+                    pass
+        try:
+            z = zipfile.ZipFile(io.BytesIO(raw))
+            for name in z.namelist():
+                with z.open(name) as f:
+                    for r in csv.reader(io.TextIOWrapper(f)):
+                        if not r or not r[0].isdigit() or len(r) < 3:
+                            continue
+                        fts = round(int(r[0]) / 1000 / 60) * 60
+                        fund_map[fts] = float(r[2]) * 100.0
+        except Exception as e:
+            if cache_file.exists():
+                cache_file.unlink(missing_ok=True)
+            print(f"[警告] {ym} 資金費率解析失敗 ({e})，該月資金費率暫以 0 計", file=sys.stderr)
+    return fund_map
+
+
 def compute_indicators(rows):
-    """計算 MA(7/14/25/30/60/99/200)、ATR(14)、4H 新高與美東盤中時間"""
+    """計算 MA(7/14/25/30/60/99/200)、ATR(14)、去極值 ATR(14)、4H 新高與美東盤中時間"""
     n = len(rows)
     closes = [r["close"] for r in rows]
     highs = [r["high"] for r in rows]
@@ -187,6 +349,7 @@ def compute_indicators(rows):
     for i in range(n):
         ps[i + 1] = ps[i] + closes[i]
 
+    trs = [0.0] * n
     tr_ps = [0.0] * (n + 1)
     for i in range(n):
         r = rows[i]
@@ -195,6 +358,7 @@ def compute_indicators(rows):
         else:
             prev_c = closes[i - 1]
             tr = max(r["high"] - r["low"], abs(r["high"] - prev_c), abs(r["low"] - prev_c))
+        trs[i] = tr
         tr_ps[i + 1] = tr_ps[i] + tr
 
     for i in range(n):
@@ -207,6 +371,10 @@ def compute_indicators(rows):
         r["ma99"] = (ps[i + 1] - ps[i + 1 - 99]) / 99.0 if i >= 98 else None
         r["ma200"] = (ps[i + 1] - ps[i + 1 - 200]) / 200.0 if i >= 199 else None
         r["atr14"] = (tr_ps[i + 1] - tr_ps[i + 1 - 14]) / 14.0 if i >= 13 else None
+        if i >= 14:
+            r["atr14_trim"] = sum(sorted(trs[i - 13:i + 1])[:12]) / 12.0
+        else:
+            r["atr14_trim"] = r["atr14"]
         r["atr_pct"] = (r["atr14"] / r["close"] * 100.0) if r["atr14"] else None
         r["high_4h"] = max(highs[i - 47:i + 1]) if i >= 47 else None
         r["is_new_4h_high"] = (i >= 47 and r["high"] >= max(highs[i - 47:i]))
@@ -219,14 +387,16 @@ def compute_indicators(rows):
         r["et_date"] = dt_et.strftime("%Y-%m-%d")
 
 
-def backtest_soxs(rows: list, backtest_start_dt: str = "2026-07-23 00:00", fee_rt_pct: float = 0.08):
-    """執行 SOXSUSDT 極簡穩健回測（無 3 日線濾網、純結構前高停損、零重疊持倉）"""
+def backtest_soxs(rows: list, backtest_start_dt: str = "2026-07-23 00:00", fee_rt_pct: float = 0.10,
+                  fund_map: dict = None, max_risk_pct: float = 0.0):
+    """執行 SOXSUSDT 極簡穩健回測（無 3 日線濾網、純結構前高停損、零重疊持倉、含資金費率）"""
     cfg = CONFIG
     trades = []
     last_used_peak_idx = -1
     busy_until_idx = -1
     max_hold = cfg["max_hold_bars"]
     next_open = cfg.get("entry_mode", "next_open") == "next_open"
+    fmap = fund_map or {}
 
     years = {int(r["et_date"][:4]) for r in rows if r["dt"] >= backtest_start_dt}
     unknown_years = sorted(years - NYSE_CALENDAR_YEARS)
@@ -283,8 +453,9 @@ def backtest_soxs(rows: list, backtest_start_dt: str = "2026-07-23 00:00", fee_r
 
         # 4. 避開「多頭排列得太漂亮（6線全多頭且高點未急拉脫離MA25）」的緩步推升通道 (如原 #7 與 #9)
         is_full_bull_stack = (r["ma7"] > r["ma14"] > r["ma25"] > r["ma30"] > r["ma60"] > r["ma99"])
-        peak_over_ma25_pct = (peak_high - peak_row["ma25"]) / peak_row["ma25"] * 100.0
-        if is_full_bull_stack and peak_over_ma25_pct < cfg["min_parabolic_over_ma25_pct"]:
+        peak_atr_trim = peak_row["atr14_trim"] or peak_atr
+        peak_over_ma25_atr = (peak_high - peak_row["ma25"]) / peak_atr_trim
+        if is_full_bull_stack and peak_over_ma25_atr < cfg["min_parabolic_over_ma25_atr"]:
             last_used_peak_idx = peak_idx
             continue
 
@@ -312,18 +483,14 @@ def backtest_soxs(rows: list, backtest_start_dt: str = "2026-07-23 00:00", fee_r
         ret2 = None
         tp1_idx = -1
         end_k = min(len(rows) - 1, i + max_hold)
+        truncated = (i + max_hold >= len(rows))
         exit_idx = end_k
         exit_p = rows[end_k]["close"]
-        mfe_atr = 0.0
         d1 = ""
         d2 = ""
 
         for k in range(first_k, end_k + 1):
             rk = rows[k]
-            fav_atr = (entry_p - rk["low"]) / atr
-            if fav_atr > mfe_atr:
-                mfe_atr = fav_atr
-
             just_hit_tp1 = False
             if not tp1_done:
                 if rk["high"] >= stop1:
@@ -344,34 +511,41 @@ def backtest_soxs(rows: list, backtest_start_dt: str = "2026-07-23 00:00", fee_r
                     ret2 = (entry_p - fill2) / entry_p * 100.0
                     exit_idx = k
                     exit_p = fill2
-                    d2 = f"尾倉防線({ret2:+.1f}%)" if stop2 < orig_stop else f"尾倉停損({ret2:+.1f}%)"
+                    d2 = f"尾倉保本({ret2:+.1f}%)" if stop2 < orig_stop else f"尾倉停損({ret2:+.1f}%)"
                 elif rk["low"] <= tp2_p:
                     ret2 = (entry_p - tp2_p) / entry_p * 100.0
                     exit_idx = k
                     exit_p = tp2_p
                     d2 = f"尾倉TP2({ret2:+.1f}%)"
-                elif mfe_atr >= cfg["runner_ma14_atr"] and rk["close"] > rk["ma14"]:
+                elif tp1_done and (not just_hit_tp1) and rk["close"] > rk["ma14"]:
                     ret2 = (entry_p - rk["close"]) / entry_p * 100.0
                     exit_idx = k
                     exit_p = rk["close"]
                     d2 = f"尾倉MA14({ret2:+.1f}%)"
 
             if just_hit_tp1:
-                stop2 = min(stop2, entry_p + cfg["runner_be_buf_atr"] * atr)
+                stop2 = min(stop2, entry_p)  # TP1 達標後次根起將尾倉防守移至真正保本價
 
             if tp1_done and ret2 is not None:
                 break
 
+        end_tag = "未平倉" if truncated else "4h"
         end_ret = (entry_p - rows[end_k]["close"]) / entry_p * 100.0
         if ret1 is None:
             ret1 = end_ret
-            d1 = f"4h({ret1:+.1f}%)"
+            d1 = f"{end_tag}({ret1:+.1f}%)"
         if ret2 is None:
             ret2 = end_ret
-            d2 = f"4h({ret2:+.1f}%)"
+            d2 = f"{end_tag}({ret2:+.1f}%)"
 
         busy_until_idx = exit_idx
-        net_ret = 0.5 * ret1 + 0.5 * ret2 - fee_rt_pct
+        funding_pct = sum(fmap.get(x["ts"], 0.0) for x in rows[entry_idx + 1:exit_idx + 1] if (x["ts"] % (8 * 3600)) == 0)
+        raw_net_ret = 0.5 * ret1 + 0.5 * ret2 - fee_rt_pct + funding_pct
+        stop_dist_pct = (orig_stop - entry_p) / entry_p * 100.0
+        rec_wt = min(1.0, cfg["ref_max_risk_pct"] / stop_dist_pct)
+        pos_wt = min(1.0, max_risk_pct / stop_dist_pct) if max_risk_pct > 0 else 1.0
+        net_ret = raw_net_ret * pos_wt
+
         f4h_low = min(x["low"] for x in rows[entry_idx:min(len(rows), i + 49)])
         drop_4h = (entry_p - f4h_low) / entry_p * 100.0
 
@@ -387,9 +561,17 @@ def backtest_soxs(rows: list, backtest_start_dt: str = "2026-07-23 00:00", fee_r
             "entry_mode": "next_open" if next_open else "close",
             "entry_p": round(entry_p, 2),
             "stop_p": round(orig_stop, 2),
+            "stop_dist_pct": round(stop_dist_pct, 2),
             "tp1_p": round(tp1_p, 2),
             "tp2_p": round(tp2_p, 2),
             "tp1_hit": tp1_idx >= 0,
+            "sl_hit": ("停損" in d1),
+            "fee_rt_pct": round(fee_rt_pct, 3),
+            "funding_pct": round(funding_pct, 3),
+            "pos_weight": round(pos_wt, 2),
+            "rec_weight": round(rec_wt, 2),
+            "raw_net_ret_pct": round(raw_net_ret, 2),
+            "sized_net_ret_pct": round(raw_net_ret * rec_wt, 2),
             "drop_4h_pct": round(drop_4h, 2),
             "exit_dt": rows[exit_idx]["dt"],
             "exit_p": round(exit_p, 2),
@@ -419,6 +601,8 @@ def print_report(trades: list, title: str):
     avg_l = sum(t["net_ret_pct"] for t in losses) / len(losses) if losses else 0.0
     pf = (sum(t["net_ret_pct"] for t in wins) / abs(sum(t["net_ret_pct"] for t in losses))) if losses else 99.9
     payoff = (avg_w / abs(avg_l)) if avg_l < 0 else 99.9
+    tot_fund = sum(t.get("funding_pct", 0.0) * t.get("pos_weight", 1.0) for t in trades)
+    worst_pot = max((t.get("stop_dist_pct", 0.0) + t.get("fee_rt_pct", 0.10)) * t.get("pos_weight", 1.0) for t in trades)
 
     eq = 0.0
     peak_eq = 0.0
@@ -437,11 +621,23 @@ def print_report(trades: list, title: str):
         else:
             cur_cl = 0
 
-    print("=" * 118)
+    sz_vals = [t.get("sized_net_ret_pct", t["net_ret_pct"]) for t in trades]
+    sz_tot = sum(sz_vals)
+    sz_gp = sum(v for v in sz_vals if v > 0)
+    sz_gl = abs(sum(v for v in sz_vals if v <= 0))
+    sz_pf = (sz_gp / sz_gl) if sz_gl > 0 else 99.9
+    sz_eq = sz_pk = sz_mdd = 0.0
+    for v in sz_vals:
+        sz_eq += v
+        sz_pk = max(sz_pk, sz_eq)
+        sz_mdd = max(sz_mdd, sz_pk - sz_eq)
+
+    print("=" * 128)
     print(f"【{title}】")
     print(f"  總出手：{n} 筆 ｜ 實戰勝率：{len(wins)}/{n} ({len(wins)/n*100:.1f}%) ｜ 獲利因子 (PF)：{pf:.2f} ｜ 盈虧比：{payoff:.2f}（均賺 {avg_w:+.2f}% / 均賠 {avg_l:+.2f}%）")
-    print(f"  累計淨報酬（1x 無槓桿單利）：{tot:+.2f}%（3x 槓桿估算 {tot*3:+.1f}%） ｜ 最大回撤 (MDD)：-{mdd:.2f}% ｜ 最大連虧：{max_cl} 筆")
-    print("-" * 118)
+    print(f"  累計淨報酬：{tot:+.2f}% ｜ 最大回撤 (MDD)：-{mdd:.2f}% ｜ 最大連虧：{max_cl} 筆 ｜ 最慘單筆潛在停損：-{worst_pot:.2f}% ｜ 資金費率：{tot_fund:+.3f}%")
+    print(f"  以損定倉參考 (單筆停損上限 {CONFIG['ref_max_risk_pct']:.1f}%)：累計 {sz_tot:+.2f}% ｜ PF {sz_pf:.2f} ｜ MDD -{sz_mdd:.2f}% ｜ 最慘停損幅 -{CONFIG['ref_max_risk_pct']:.2f}%")
+    print("-" * 128)
     print("  逐月表現：")
     by_m = {}
     for t in trades:
@@ -450,28 +646,31 @@ def print_report(trades: list, title: str):
         arr = by_m[ym]
         w = sum(1 for x in arr if x["net_ret_pct"] > 0)
         print(f"    {ym} | {len(arr):>2} 筆 | 勝率 {w:>2}/{len(arr):<2} ({w/len(arr)*100:5.1f}%) | 月淨利 {sum(x['net_ret_pct'] for x in arr):>+6.2f}%")
-    print("-" * 118)
-    print(f"{'#':>2} | {'進場時間 (TPE)':<16} | {'進場價':>6} | {'4H高點':>6} | {'前高停損':>6} | {'乖離':>6} | {'4H最大跌':>7} | {'淨損益':>7} | {'動態分批出場明細'}")
-    print("-" * 118)
+    print("-" * 128)
+    print(f"{'#':>2} | {'進場時間 (TPE)':<16} | {'進場價':>6} | {'4H高點':>6} | {'前高停損':>6} | {'停損幅':>7} | {'乖離':>6} | {'4H最大跌':>7} | {'淨損益':>7} | {'動態分批出場明細'}")
+    print("-" * 128)
     for idx, t in enumerate(trades, 1):
         star = " ★10/31截圖" if t.get("signal_dt", t["entry_dt"]).startswith("2026-10-31 03:") else ""
         print(
             f"{idx:>2} | {t['entry_dt']:<16} | {t['entry_p']:>6.2f} | "
-            f"{t['peak_high']:>6.2f} | {t['stop_p']:>6.2f} | {t['surge_atr']:>4.1f}AT | "
+            f"{t['peak_high']:>6.2f} | {t['stop_p']:>6.2f} | -{t['stop_dist_pct']:>5.2f}% | {t['surge_atr']:>4.1f}AT | "
             f"-{t['drop_4h_pct']:>5.2f}% | {t['net_ret_pct']:>+6.2f}% | {t['reason']}{star}"
         )
-    print("=" * 118)
+    print("=" * 128)
 
 
-def run_backtest(start: str, end: str, fee_rt: float = 0.08, entry_mode: str = "next_open"):
-    """下載 + 計算指標 + 回測，回傳 (rows, trades, 實際資料最後日期 YYYY-MM-DD)"""
+def run_backtest(start: str, end: str, fee_rt: float = 0.10, entry_mode: str = "next_open",
+                 use_cache: bool = True, max_risk_pct: float = 0.0):
+    """下載 K 線 + 資金費率 + 計算指標 + 回測，回傳 (rows, trades, 實際資料最後日期 YYYY-MM-DD)"""
     CONFIG["entry_mode"] = entry_mode
     warmup_start = (datetime.strptime(start, "%Y-%m-%d") - timedelta(days=3)).strftime("%Y-%m-%d")
-    print(f"正在從 Binance 下載 {SYMBOL} 5m 歷史 K 線 ({warmup_start} ~ {end})...")
-    rows = download_soxs_5m(warmup_start, end)
-    compute_indicators(rows)
-    trades = backtest_soxs(rows, backtest_start_dt=f"{start} 00:00", fee_rt_pct=fee_rt)
+    print(f"正在載入 {SYMBOL} 5m K 線與資金費率 ({warmup_start} ~ {end})...")
+    rows = download_soxs_5m(warmup_start, end, use_cache=use_cache)
     last_day = datetime.fromtimestamp(rows[-1]["ts"], timezone.utc).strftime("%Y-%m-%d")
+    fund_map = download_soxs_funding(start, last_day, use_cache=use_cache)
+    compute_indicators(rows)
+    trades = backtest_soxs(rows, backtest_start_dt=f"{start} 00:00", fee_rt_pct=fee_rt,
+                           fund_map=fund_map, max_risk_pct=max_risk_pct)
     return rows, trades, last_day
 
 
@@ -480,15 +679,22 @@ def main():
     parser = argparse.ArgumentParser(description="SOXSUSDT 5m 起跌點狙擊 (無 3 日線極簡穩健版)")
     parser.add_argument("--start", default="2026-07-23", help="正式回測起始日 (YYYY-MM-DD)")
     parser.add_argument("--end", default=yesterday_utc, help="正式回測結束日 (YYYY-MM-DD，預設 = 昨天 UTC，未發布的日期自動截掉)")
-    parser.add_argument("--fee-rt", type=float, default=0.08, help="來回手續費+滑價總成本 %% (預設 0.08%%)")
+    parser.add_argument("--fee-rt", type=float, default=0.10, help="來回手續費+滑價總成本 %% (預設 0.10%%)")
+    parser.add_argument("--max-risk-pct", type=float, default=0.0,
+                        help="若 > 0，啟用以損定倉：單筆部位 = min(1x, max_risk_pct / 停損距離%%)")
     parser.add_argument("--entry", choices=["next_open", "close"], default="next_open",
                         help="進場方式：next_open = 訊號 K 收盤後下一根開盤進場 (預設，實盤可行)；close = 訊號 K 收盤價成交 (舊版，較理想化)")
+    parser.add_argument("--no-cache", action="store_true", help="略過本地 .cache/ 強制重新從 Binance Vision 下載")
     parser.add_argument("--export-json", default="", help="匯出交易明細 JSON 路徑")
     args = parser.parse_args()
 
-    rows, trades, last_day = run_backtest(args.start, args.end, args.fee_rt, args.entry)
+    rows, trades, last_day = run_backtest(
+        args.start, args.end, args.fee_rt, args.entry,
+        use_cache=not args.no_cache, max_risk_pct=args.max_risk_pct,
+    )
     entry_label = "次根開盤進場" if args.entry == "next_open" else "訊號K收盤進場"
-    print_report(trades, f"SOXSUSDT 5m 起跌點狙擊 (無 3 日線極簡穩健版｜{args.start} ~ {last_day}｜{entry_label}｜成本 {args.fee_rt:.2f}%)")
+    size_label = f"以損定倉≤{args.max_risk_pct:.1f}%" if args.max_risk_pct > 0 else "1x固定名義"
+    print_report(trades, f"SOXSUSDT 5m 起跌點狙擊 ({args.start} ~ {last_day}｜{entry_label}｜{size_label}｜成本 {args.fee_rt:.2f}%+費率)")
 
     if args.export_json:
         with open(args.export_json, "w", encoding="utf-8") as f:
