@@ -78,16 +78,20 @@ def main():
     ap = argparse.ArgumentParser(description="重新產生 soxs-sniper.html 儀表板資料")
     ap.add_argument("--start", default="2026-07-23")
     ap.add_argument("--end", default=today_utc)
+    ap.add_argument("--source", choices=["auto", "binance", "bingx"], default="auto")
     ap.add_argument("--fee-rt", type=float, default=0.10)
     ap.add_argument("--no-cache", action="store_true")
     args = ap.parse_args()
 
-    rows, trades, last_day = S.run_backtest(args.start, args.end, args.fee_rt, "next_open", use_cache=not args.no_cache)
-    S.print_report(trades, f"儀表板資料｜{args.start} ~ {last_day}｜次根開盤進場｜成本 {args.fee_rt:.2f}%+費率")
+    rows, trades, last_day = S.run_backtest(
+        args.start, args.end, args.fee_rt, "next_open", use_cache=not args.no_cache, source=args.source
+    )
+    eff_start = max(args.start, rows[200]["dt"][:10]) if args.source == "bingx" and len(rows) > 200 else args.start
+    S.print_report(trades, f"儀表板資料｜{eff_start} ~ {last_day}｜次根開盤進場｜成本 {args.fee_rt:.2f}%+費率")
 
     packed = pack_trades(rows, trades)
     meta = {
-        "start": args.start,
+        "start": eff_start,
         "end": last_day,
         "is_end": IN_SAMPLE_END,
         "fee": args.fee_rt,

@@ -25,11 +25,13 @@ SOXSUSDT 5m「創 4 小時高點後 + 同時跌破 MA25 & MA30」起跌點狙擊
 
 資料完整性與快取：
   - 歷史整月優先抓 Binance Vision 月包，當月/缺失月份抓日包並快取至 .cache/，冷啟動僅數秒、熱重跑 < 1 秒
-  - 尚未出日包的當日已收盤 5m K，自動嘗試從 Binance Futures 官方 REST API (fapi.binance.com) 補齊（不寫入快取）
+  - 尚未出日包的當日已收盤 5m K，先試 Binance Futures REST API (fapi.binance.com)，受限時自動改由 BingX (`NCSKSOXS12USD-USDT`) 補齊（不寫入快取）
+  - 可用 `--source bingx` 直接純跑 BingX 5m 永續合約歷史 (保留約 45 天滾動歷史)
   - 支援上市首日 (2026-07-16，179 根 5m K) 暖機；中間任一天缺漏或時間不連續皆報錯中止
 
 使用方式：
-  python3 soxs_sniper.py                                  # 預設 2026-07-23 ~ 今天 UTC (成本 0.10%)
+  python3 soxs_sniper.py                                  # 預設 2026-07-23 ~ 今天 UTC (Binance Vision + 當日即時補齊)
+  python3 soxs_sniper.py --source bingx                   # 純用 BingX SOXS-USDT 永續合約 5m 資料回測
   python3 soxs_sniper.py --max-risk-pct 3.5               # 啟用「以損定倉」：單筆最大停損風險壓在 3.5%
   python3 soxs_sniper.py --fee-rt 0.25                    # 高滑價壓力測試
   python3 soxs_sniper.py --no-cache                       # 略過本地快取強制重新下載
@@ -52,6 +54,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 SYMBOL = "SOXSUSDT"
+BINGX_SYMBOL = "NCSKSOXS12USD-USDT"
 TZ_TPE = timezone(timedelta(hours=8))
 BARS_PER_DAY = 288        # 5m K 完整一天 288 根
 LISTING_DATE = "2026-07-16"
@@ -214,15 +217,120 @@ def _fetch_fapi_unarchived_5m(start_day_ymd: str, end_day_ymd: str, last_verifie
     return (tail_rows, "")
 
 
-def download_soxs_5m(start_ymd: str, end_ymd: str, retries: int = 5, use_cache: bool = True):
-    """從 Binance Vision 官方歷史資料庫下載 SOXSUSDT 5m 永續合約 K 線 (月包優先 + 日包補充 + 本地快取)
+def _fetch_bingx_klines_range(start_ms: int, end_ms: int, retries: int = 4):
+    """分頁抓取 BingX 永續合約 (BINGX_SYMBOL) 區間內已收盤 5m K 線；回傳 (rows, err_msg)"""
+    now_ms = int(time.time() * 1000)
+    end_ms = min(end_ms, now_ms)
+    if start_ms > end_ms:
+        return ([], "尚未到該時間區間")
+
+    by_ts = {}
+    chunk_end_ms = end_ms
+    step_ms = 900 * 300_000  # BingX 單次 limit=1000，每次往回推進 900 根確保不漏 K 棒
+    while chunk_end_ms >= start_ms:
+        chunk_start_ms = max(start_ms, chunk_end_ms - step_ms)
+        url = (
+            f"https://open-api.bingx.com/openApi/swap/v3/quote/klines"
+            f"?symbol={BINGX_SYMBOL}&interval=5m&startTime={chunk_start_ms}&endTime={chunk_end_ms}&limit=1000"
+        )
+        raw_json = None
+        last_err = ""
+        for attempt in range(retries):
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+                with urllib.request.urlopen(req, timeout=12) as resp:
+                    parsed = json.loads(resp.read().decode("utf-8"))
+                if parsed.get("code", -1) == 100410:
+                    last_err = f"BingX code=100410 {parsed.get('msg', '')}".strip()
+                else:
+                    raw_json = parsed
+                    break
+            except urllib.error.HTTPError as e:
+                last_err = f"HTTP {e.code}"
+            except Exception as e:
+                last_err = f"{type(e).__name__}: {e}"
+            time.sleep(min(5.0, 0.8 * (2 ** attempt)))
+
+        if raw_json is None:
+            return ([], last_err)
+        if raw_json.get("code", -1) != 0:
+            return ([], f"BingX code={raw_json.get('code')} {raw_json.get('msg', '')}".strip())
+
+        arr = raw_json.get("data") or []
+        if not arr and by_ts:
+            break
+
+        for b in arr:
+            open_ms = int(b["time"])
+            if open_ms + 300_000 > now_ms or open_ms < start_ms or open_ms > end_ms:
+                continue
+            ts = open_ms // 1000
+            by_ts[ts] = {
+                "ts": ts,
+                "dt": datetime.fromtimestamp(ts, TZ_TPE).strftime("%Y-%m-%d %H:%M"),
+                "open": float(b["open"]),
+                "high": float(b["high"]),
+                "low": float(b["low"]),
+                "close": float(b["close"]),
+                "vol": float(b["volume"]),
+            }
+
+        chunk_end_ms = chunk_start_ms - 1
+        time.sleep(0.08)
+
+    rows = [by_ts[t] for t in sorted(by_ts)]
+    if not rows:
+        return ([], "BingX 尚無已收盤 5m K 資料")
+    for idx in range(1, len(rows)):
+        if rows[idx]["ts"] - rows[idx - 1]["ts"] != 300:
+            return ([], f"BingX 回傳 K 棒時間不連續 ({rows[idx - 1]['dt']} -> {rows[idx]['dt']})")
+    return (rows, "")
+
+
+def _fetch_bingx_unarchived_5m(start_day_ymd: str, end_day_ymd: str, last_verified_ts: int = None):
+    """嘗試從 BingX 公開永續合約 API 補齊尚未出日包的當日已收盤 5m K (不寫入快取)"""
+    start_ms = int(datetime.strptime(start_day_ymd, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp() * 1000)
+    end_day_end_ms = int((datetime.strptime(end_day_ymd, "%Y-%m-%d") + timedelta(days=1))
+                         .replace(tzinfo=timezone.utc).timestamp() * 1000) - 1
+    tail_rows, err = _fetch_bingx_klines_range(start_ms, end_day_end_ms)
+    if err:
+        return ([], err)
+    if last_verified_ts is not None and tail_rows[0]["ts"] - last_verified_ts != 300:
+        return ([], "BingX 與歷史最後一根 K 不連續")
+    return (tail_rows, "")
+
+
+def download_bingx_full_5m(start_ymd: str, end_ymd: str):
+    """從 BingX 公開永續合約 API 下載完整可得區間之 SOXS-USDT 5m K 線"""
+    start_ms = int(datetime.strptime(start_ymd, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp() * 1000)
+    end_day_end_ms = int((datetime.strptime(end_ymd, "%Y-%m-%d") + timedelta(days=1))
+                         .replace(tzinfo=timezone.utc).timestamp() * 1000) - 1
+    rows, err = _fetch_bingx_klines_range(start_ms, end_day_end_ms)
+    if err:
+        raise SystemExit(f"[資料錯誤] BingX {BINGX_SYMBOL} 5m 下載失敗：{err}")
+    if rows[0]["ts"] * 1000 > start_ms + 300_000:
+        print(
+            f"[提示] BingX {BINGX_SYMBOL} 5m 滾動歷史最早保留至 {rows[0]['dt']} TPE，起點自動對齊實際可得資料",
+            file=sys.stderr,
+        )
+    gaps = [(rows[i - 1]["dt"], rows[i]["dt"]) for i in range(1, len(rows)) if rows[i]["ts"] - rows[i - 1]["ts"] != 300]
+    if gaps:
+        raise SystemExit(f"[資料錯誤] BingX K 棒時間不連續 ({len(gaps)} 處)，例如：{gaps[:3]}")
+    return rows
+
+
+def download_soxs_5m(start_ymd: str, end_ymd: str, retries: int = 5, use_cache: bool = True, source: str = "auto"):
+    """下載 SOXS 5m 永續合約 K 線 (source='auto': Binance Vision + fapi/BingX 當日補齊；'bingx': 純 BingX)
 
     資料完整性保證：
       - 已結束月份優先抓取月包並快取至 .cache/，當月或尚未出月包則併行抓取日包
       - 自動辨識上市首日 (2026-07-16 共 179 根)，暖機日期若早於上市日會自動對齊
-      - 結尾若有「尚未發布」(HTTP 404) 的日期 → 先嘗試從 fapi.binance.com 補齊已收盤 5m K (不寫快取)，失敗才截掉
+      - 結尾若有「尚未發布」(HTTP 404) 的日期 → 先試 fapi.binance.com，auto 模式受限時改由 BingX 補齊已收盤 5m K (不寫快取)
       - 中間任何一天缺資料、根數不對、或 K 棒時間不連續 → 直接報錯中止 (絕不默默拼接)
     """
+    if source == "bingx":
+        return download_bingx_full_5m(start_ymd, end_ymd)
+
     if end_ymd < LISTING_DATE:
         raise SystemExit(f"[資料錯誤] {SYMBOL} 於 {LISTING_DATE} 上市，{start_ymd} ~ {end_ymd} 無資料")
     if start_ymd < LISTING_DATE:
@@ -360,12 +468,24 @@ def download_soxs_5m(start_ymd: str, end_ymd: str, retries: int = 5, use_cache: 
                     f"{len(tail_rows)} 根已收盤 5m K (至 {tail_rows[-1]['dt']} TPE，不寫入快取)",
                     file=sys.stderr,
                 )
-            elif not verified_days:
-                raise SystemExit(f"[資料錯誤] {start_ymd} ~ {end_ymd} 完全沒有可用的 {SYMBOL} 5m 資料 ({tail_err})")
-            else:
+            elif source == "auto":
+                bx_rows, bx_err = _fetch_bingx_unarchived_5m(tail_start, tail_end, last_verified_ts=last_verified_ts)
+                if bx_rows:
+                    tail_rows = bx_rows
+                    print(
+                        f"[提示] {tail_start} ~ {tail_end} 尚未出 Binance Vision 日包且 fapi 受限 ({tail_err})，"
+                        f"已改由 BingX ({BINGX_SYMBOL}) 即時補齊 {len(tail_rows)} 根已收盤 5m K (至 {tail_rows[-1]['dt']} TPE，不寫入快取)",
+                        file=sys.stderr,
+                    )
+                else:
+                    tail_err = f"{tail_err}; BingX: {bx_err}"
+
+            if not tail_rows:
+                if not verified_days:
+                    raise SystemExit(f"[資料錯誤] {start_ymd} ~ {end_ymd} 完全沒有可用的 {SYMBOL} 5m 資料 ({tail_err})")
                 cutoff_day = daily_dates[last_ok] if last_ok >= 0 else max(verified_days)
                 print(
-                    f"[提示] {tail_start} ~ {tail_end} 的資料 Binance Vision 尚未發布，且 fapi.binance.com 在目前環境無法取得 "
+                    f"[提示] {tail_start} ~ {tail_end} 的資料 Binance Vision 尚未發布，且即時備援無法取得 "
                     f"({tail_err})，回測自動截止於 {cutoff_day}",
                     file=sys.stderr,
                 )
@@ -826,16 +946,18 @@ def print_report(trades: list, title: str):
 
 
 def run_backtest(start: str, end: str, fee_rt: float = 0.10, entry_mode: str = "next_open",
-                 use_cache: bool = True, max_risk_pct: float = 0.0):
+                 use_cache: bool = True, max_risk_pct: float = 0.0, source: str = "auto"):
     """下載 K 線 + 資金費率 + 計算指標 + 回測，回傳 (rows, trades, 實際資料最後日期 YYYY-MM-DD)"""
     CONFIG["entry_mode"] = entry_mode
     warmup_start = (datetime.strptime(start, "%Y-%m-%d") - timedelta(days=3)).strftime("%Y-%m-%d")
-    print(f"正在載入 {SYMBOL} 5m K 線與資金費率 ({warmup_start} ~ {end})...")
-    rows = download_soxs_5m(warmup_start, end, use_cache=use_cache)
+    src_label = f"BingX {BINGX_SYMBOL}" if source == "bingx" else SYMBOL
+    print(f"正在載入 {src_label} 5m K 線" + ("" if source == "bingx" else "與資金費率") + f" ({warmup_start} ~ {end})...")
+    rows = download_soxs_5m(warmup_start, end, use_cache=use_cache, source=source)
     last_day = datetime.fromtimestamp(rows[-1]["ts"], timezone.utc).strftime("%Y-%m-%d")
-    fund_map = download_soxs_funding(start, last_day, use_cache=use_cache)
+    fund_map = {} if source == "bingx" else download_soxs_funding(start, last_day, use_cache=use_cache)
     compute_indicators(rows)
-    trades = backtest_soxs(rows, backtest_start_dt=f"{start} 00:00", fee_rt_pct=fee_rt,
+    effective_start = max(start, rows[200]["dt"][:10]) if source == "bingx" and len(rows) > 200 else start
+    trades = backtest_soxs(rows, backtest_start_dt=f"{effective_start} 00:00", fee_rt_pct=fee_rt,
                            fund_map=fund_map, max_risk_pct=max_risk_pct)
     return rows, trades, last_day
 
@@ -844,7 +966,9 @@ def main():
     today_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     parser = argparse.ArgumentParser(description="SOXSUSDT 5m 起跌點狙擊 (正盤急拉 + 高檔M頭雙觸發穩健版)")
     parser.add_argument("--start", default="2026-07-23", help="正式回測起始日 (YYYY-MM-DD)")
-    parser.add_argument("--end", default=today_utc, help="正式回測結束日 (YYYY-MM-DD，預設 = 今天 UTC，未出日包先試 fapi 補齊)")
+    parser.add_argument("--end", default=today_utc, help="正式回測結束日 (YYYY-MM-DD，預設 = 今天 UTC，未出日包自動即時補齊)")
+    parser.add_argument("--source", choices=["auto", "binance", "bingx"], default="auto",
+                        help="資料來源：auto = Binance Vision + fapi/BingX 即時補齊 (預設)；binance = 僅 Binance；bingx = 純 BingX")
     parser.add_argument("--fee-rt", type=float, default=0.10, help="來回手續費+滑價總成本 %% (預設 0.10%%)")
     parser.add_argument("--max-risk-pct", type=float, default=0.0,
                         help="若 > 0，啟用以損定倉：單筆部位 = min(1x, max_risk_pct / 停損距離%%)")
@@ -856,11 +980,14 @@ def main():
 
     rows, trades, last_day = run_backtest(
         args.start, args.end, args.fee_rt, args.entry,
-        use_cache=not args.no_cache, max_risk_pct=args.max_risk_pct,
+        use_cache=not args.no_cache, max_risk_pct=args.max_risk_pct, source=args.source,
     )
     entry_label = "次根開盤進場" if args.entry == "next_open" else "訊號K收盤進場"
     size_label = f"以損定倉≤{args.max_risk_pct:.1f}%" if args.max_risk_pct > 0 else "1x固定名義"
-    print_report(trades, f"SOXSUSDT 5m 起跌點狙擊 ({args.start} ~ {last_day}｜{entry_label}｜{size_label}｜成本 {args.fee_rt:.2f}%+費率)")
+    report_start = max(args.start, rows[200]["dt"][:10]) if args.source == "bingx" and len(rows) > 200 else args.start
+    title_sym = f"BingX SOXS-USDT 5m 起跌點狙擊" if args.source == "bingx" else "SOXSUSDT 5m 起跌點狙擊"
+    cost_label = f"成本 {args.fee_rt:.2f}%" if args.source == "bingx" else f"成本 {args.fee_rt:.2f}%+費率"
+    print_report(trades, f"{title_sym} ({report_start} ~ {last_day}｜{entry_label}｜{size_label}｜{cost_label})")
 
     if args.export_json:
         with open(args.export_json, "w", encoding="utf-8") as f:
