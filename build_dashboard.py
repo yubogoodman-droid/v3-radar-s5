@@ -38,8 +38,10 @@ def pack_trades(rows, trades):
         bars = [pack_bar(rows[k]) for k in range(lo, hi + 1)]
         out.append({
             "no": no,
+            "mode": t.get("mode", "正盤急拉"),
             "p_dt": t["peak_dt"][5:],
             "p_h": t["peak_high"],
+            "m2_h": t.get("m2_high"),
             "srg": t["surge_atr"],
             "atr": round(t["atr"], 2),
             "s_dt": t["signal_dt"][5:],
@@ -62,6 +64,7 @@ def pack_trades(rows, trades):
             "rsn": t["reason"],
             "oos": t["entry_dt"][:10] > IN_SAMPLE_END,
             "pi": t["peak_idx"] - lo,
+            "m2_i": (t["m2_idx"] - lo) if t.get("m2_idx", -1) >= 0 else -1,
             "si": t["signal_idx"] - lo,
             "ei": t["entry_idx"] - lo,
             "xi": t["exit_idx"] - lo,
@@ -71,10 +74,10 @@ def pack_trades(rows, trades):
 
 
 def main():
-    yesterday_utc = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%d")
+    today_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     ap = argparse.ArgumentParser(description="重新產生 soxs-sniper.html 儀表板資料")
     ap.add_argument("--start", default="2026-07-23")
-    ap.add_argument("--end", default=yesterday_utc)
+    ap.add_argument("--end", default=today_utc)
     ap.add_argument("--fee-rt", type=float, default=0.10)
     ap.add_argument("--no-cache", action="store_true")
     args = ap.parse_args()

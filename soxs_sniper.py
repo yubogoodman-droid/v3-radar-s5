@@ -1,30 +1,35 @@
 #!/usr/bin/env python3
 """
-SOXSUSDT 5m「創 4 小時高點後 + 同時跌破 MA25 & MA30」起跌點狙擊與回測腳本 (極簡穩健版)
-======================================================================================
+SOXSUSDT 5m「創 4 小時高點後 + 同時跌破 MA25 & MA30」起跌點狙擊與回測腳本 (雙觸發穩健版)
+========================================================================================
 專注單一標的：SOXSUSDT (Binance 3倍做空半導體永續合約，不加 3 日線濾網、規則極簡)
 
-核心策略邏輯：
-  1. 【美股正盤時段】：嚴格限定美股現金正盤 (美東 ET 09:30 ~ 16:00，自動處理夏/冬令時)，
-     徹底過濾亞洲盤與週末缺乏現貨報價的無量假破線。
-     另外排除 NYSE 休市日 (感恩節、勞動節…)，半天市 (如感恩節隔天) 只在 13:00 ET 收盤前找訊號。
-  2. 【起跌觸發條件】：過去 15 根 5m K (75 分鐘) 內創下 4 小時新高，且高點距離綠線 MA(60) >= 5.0 倍
-     5m ATR(14)；接著出現實體下跌黑 K 同時收盤跌破 MA(25) 與 MA(30)，且短線 MA(7) 下彎。
-     若破線當下 6 條均線仍呈完美多頭排列 (MA7>14>25>30>60>99)，要求高點離 MA(25) >= 3.5 倍
-     去極值 ATR(14)，避開穩健緩漲多頭通道。
+核心策略邏輯（雙觸發結構）：
+  1. 【模式 A｜正盤急拉 (`正盤急拉`)】：
+     - 美股現金正盤 (美東 ET 09:30 ~ 16:00，自動處理夏/冬令時，排除 NYSE 休市日、半天市 13:00 ET 收盤)
+     - 過去 15 根 5m K (75 分鐘) 內創 4 小時新高，且高點距離綠線 MA(60) >= 5.0 倍 5m ATR(14)
+     - 實體下跌黑 K 同時收盤跌破 MA(25) 與 MA(30)（前一根仍在至少一條之上），且短線 MA(7) 下彎
+     - 若破線當下 6 條均線仍呈完美多頭排列 (MA7>14>25>30>60>99)，要求高點離 MA(25) >= 3.5 倍去極值 ATR(14)
+  2. 【模式 B｜高檔 M 頭右肩破線 (`高檔M頭`)】：
+     - 涵蓋美股盤前校正至正盤 (美東 ET 04:00 ~ 16:00，排除 NYSE 休市日、半天市 13:00 ET 收盤)
+     - 過去 24 根 5m K (2 小時) 內左峰創 4H 新高，離綠線 MA(60) >= 3.8 倍 ATR(14)
+     - M 頭結構確認：左峰後回檔谷底 >= 2.0 倍 ATR，接著反彈打出右肩 (反彈 >= 1.5 倍 ATR、右肩高點 < 左峰且收盤站回 MA25 & MA30)
+     - 右肩出現後 6 根 (30 分鐘) 內出現實體黑 K (實體 >= 0.8 ATR)，由前一根收盤同時在 MA25/30 之上一次貫穿跌破雙線
+     - 短均已死叉 (MA7 < MA14 且 MA7 下彎)，且整體仍處於多頭高檔位階 (收盤與 MA60 皆在 MA200 之上)
   3. 【實盤化進場】：訊號 K 收盤確認後，以「下一根 K 開盤價」市價進場 (預設；可用 --entry close 切回舊版)。
   4. 【純結構前高停損 + 50/50 動態 ATR 止盈】：
-     - 初始停損：直接設在剛創下的 4H 高點上方一點點 (4H前高 + 0.2*ATR)，不被進場小反抽洗出場
+     - 初始停損：直接設在剛創下的 4H 前高上方一點點 (4H前高 + 0.2*ATR)，不被進場小反抽洗出場
      - 前 50% 倉位 (TP1)：順向跌達 2.5 倍 ATR 立刻落袋，次根 K 起將尾倉防守移至進場價 (真正保本)
      - 後 50% 尾倉 (TP2)：TP1 達標後，只要收盤站回青線 MA(14) 立即鎖利，或達 6.0 倍 ATR 止盈 (最長持倉 4H)
      - 若 K 棒開盤直接跳空越過停損，以開盤價成交；同時納入歷史資金費率與雙邊 Taker 手續費 (預設 0.10%)
 
 資料完整性與快取：
   - 歷史整月優先抓 Binance Vision 月包，當月/缺失月份抓日包並快取至 .cache/，冷啟動僅數秒、熱重跑 < 1 秒
+  - 尚未出日包的當日已收盤 5m K，自動嘗試從 Binance Futures 官方 REST API (fapi.binance.com) 補齊（不寫入快取）
   - 支援上市首日 (2026-07-16，179 根 5m K) 暖機；中間任一天缺漏或時間不連續皆報錯中止
 
 使用方式：
-  python3 soxs_sniper.py                                  # 預設 2026-07-23 ~ 最新已發布日期 (成本 0.10%)
+  python3 soxs_sniper.py                                  # 預設 2026-07-23 ~ 今天 UTC (成本 0.10%)
   python3 soxs_sniper.py --max-risk-pct 3.5               # 啟用「以損定倉」：單筆最大停損風險壓在 3.5%
   python3 soxs_sniper.py --fee-rt 0.25                    # 高滑價壓力測試
   python3 soxs_sniper.py --no-cache                       # 略過本地快取強制重新下載
@@ -54,9 +59,16 @@ LISTING_BARS = 179        # SOXSUSDT 上市首日 09:05~23:55 UTC 共 179 根
 CACHE_DIR = Path(__file__).resolve().parent / ".cache"
 
 CONFIG = {
-    "lookback_after_high": 15,          # 創 4H 高點後 15 根 5m K 內 (75 分鐘內)
-    "min_surge_atr": 5.0,               # 4H 高點離綠線 MA(60) >= 5.0 倍 ATR(14)
-    "min_parabolic_over_ma25_atr": 3.5, # 若進場時 6 條均線仍呈完美多頭排列 (MA7>14>25>30>60>99)，要求高點離 MA25 >= 3.5 倍去極值 ATR(14)，否則視為緩漲多頭通道不逆勢空
+    "lookback_after_high": 15,          # 模式 A：創 4H 高點後 15 根 5m K 內 (75 分鐘內)
+    "min_surge_atr": 5.0,               # 模式 A：4H 高點離綠線 MA(60) >= 5.0 倍 ATR(14)
+    "min_parabolic_over_ma25_atr": 3.5, # 模式 A：若 6 條均線仍呈完美多頭排列 (MA7>14>25>30>60>99)，要求高點離 MA25 >= 3.5 倍去極值 ATR(14)
+    "mtop_et_open_hm": 400,             # 模式 B (高檔 M 頭)：涵蓋美股盤前校正至正盤 (04:00 ~ 16:00 ET)
+    "mtop_lookback": 24,                # 模式 B：左峰在過去 24 根 5m K 內 (2 小時內)
+    "mtop_min_surge_atr": 3.8,          # 模式 B：左峰離綠線 MA(60) >= 3.8 倍 ATR(14)
+    "mtop_min_drop_atr": 2.0,           # 模式 B：左峰回檔至中間谷底 >= 2.0 倍 ATR(14)
+    "mtop_min_bounce_atr": 1.5,         # 模式 B：谷底反彈至右肩 >= 1.5 倍 ATR(14)（且右肩 < 左峰並站回 MA25/30）
+    "mtop_max_bars_after_p2": 6,        # 模式 B：右肩確認後 6 根 K (30 分鐘) 內同時跌破 MA25 & MA30
+    "mtop_min_body_atr": 0.8,           # 模式 B：破線黑 K 實體長度 >= 0.8 倍 ATR(14)
     "peak_stop_buf_atr": 0.2,           # 純結構前高停損：4H 前高 + 0.2 倍 ATR
     "tp1_atr": 2.5,                     # 前 50% 倉位止盈目標：2.5 倍 ATR（達標後尾倉移至保本價，且站回 MA14 即鎖利）
     "tp2_atr": 6.0,                     # 後 50% 尾倉止盈目標：6.0 倍 ATR
@@ -141,13 +153,74 @@ def _parse_kline_zip(raw: bytes):
     return rows
 
 
+def _fetch_fapi_unarchived_5m(start_day_ymd: str, end_day_ymd: str, last_verified_ts: int = None):
+    """嘗試從 Binance Futures 官方 REST API (fapi.binance.com) 補齊尚未出日包的當日已收盤 5m K (不寫入快取)"""
+    start_ms = int(datetime.strptime(start_day_ymd, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp() * 1000)
+    now_ms = int(time.time() * 1000)
+    end_day_end_ms = int((datetime.strptime(end_day_ymd, "%Y-%m-%d") + timedelta(days=1))
+                         .replace(tzinfo=timezone.utc).timestamp() * 1000) - 1
+    end_ms = min(end_day_end_ms, now_ms)
+    if start_ms > end_ms:
+        return ([], "尚未到該日開盤時間")
+
+    by_ts = {}
+    cur_ms = start_ms
+    while cur_ms <= end_ms:
+        url = (f"https://fapi.binance.com/fapi/v1/klines?symbol={SYMBOL}&interval=5m"
+               f"&startTime={cur_ms}&endTime={end_ms}&limit=1500")
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                raw_json = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            return ([], f"HTTP {e.code}" + (" (地區受限)" if e.code == 451 else ""))
+        except Exception as e:
+            return ([], f"{type(e).__name__}: {e}")
+
+        if not isinstance(raw_json, list) or not raw_json:
+            break
+
+        for k in raw_json:
+            open_ms = int(k[0])
+            close_ms = int(k[6])
+            if close_ms >= now_ms or open_ms < start_ms or open_ms > end_ms:
+                continue
+            ts = open_ms // 1000
+            by_ts[ts] = {
+                "ts": ts,
+                "dt": datetime.fromtimestamp(ts, TZ_TPE).strftime("%Y-%m-%d %H:%M"),
+                "open": float(k[1]),
+                "high": float(k[2]),
+                "low": float(k[3]),
+                "close": float(k[4]),
+                "vol": float(k[5]),
+            }
+
+        if len(raw_json) < 1500:
+            break
+        next_ms = int(raw_json[-1][0]) + 300_000
+        if next_ms <= cur_ms:
+            break
+        cur_ms = next_ms
+
+    tail_rows = [by_ts[t] for t in sorted(by_ts)]
+    if not tail_rows:
+        return ([], "尚無已收盤 5m K 資料")
+    if last_verified_ts is not None and tail_rows[0]["ts"] - last_verified_ts != 300:
+        return ([], "與歷史最後一根 K 不連續")
+    for idx in range(1, len(tail_rows)):
+        if tail_rows[idx]["ts"] - tail_rows[idx - 1]["ts"] != 300:
+            return ([], "fapi 回傳 K 棒時間不連續")
+    return (tail_rows, "")
+
+
 def download_soxs_5m(start_ymd: str, end_ymd: str, retries: int = 5, use_cache: bool = True):
     """從 Binance Vision 官方歷史資料庫下載 SOXSUSDT 5m 永續合約 K 線 (月包優先 + 日包補充 + 本地快取)
 
     資料完整性保證：
       - 已結束月份優先抓取月包並快取至 .cache/，當月或尚未出月包則併行抓取日包
       - 自動辨識上市首日 (2026-07-16 共 179 根)，暖機日期若早於上市日會自動對齊
-      - 結尾若有「尚未發布」(HTTP 404) 的日期 → 提示並截掉
+      - 結尾若有「尚未發布」(HTTP 404) 的日期 → 先嘗試從 fapi.binance.com 補齊已收盤 5m K (不寫快取)，失敗才截掉
       - 中間任何一天缺資料、根數不對、或 K 棒時間不連續 → 直接報錯中止 (絕不默默拼接)
     """
     if end_ymd < LISTING_DATE:
@@ -227,6 +300,7 @@ def download_soxs_5m(start_ymd: str, end_ymd: str, retries: int = 5, use_cache: 
             daily_dates.extend(m_dates)
 
     daily_dates.sort()
+    tail_rows = []
 
     def fetch_day(d):
         exp = _expected_bars(d)
@@ -262,13 +336,6 @@ def download_soxs_5m(start_ymd: str, end_ymd: str, retries: int = 5, use_cache: 
         while last_ok >= 0 and results[last_ok][0] == "not_found":
             last_ok -= 1
 
-        if last_ok < 0 and not verified_days:
-            raise SystemExit(f"[資料錯誤] {start_ymd} ~ {end_ymd} 完全沒有可用的 {SYMBOL} 5m 資料")
-        if last_ok < len(daily_dates) - 1:
-            cutoff_day = daily_dates[last_ok] if last_ok >= 0 else max(verified_days)
-            print(f"[提示] {daily_dates[last_ok + 1]} ~ {daily_dates[-1]} 的資料 Binance 尚未發布，回測自動截止於 {cutoff_day}",
-                  file=sys.stderr)
-
         problems = []
         for d, (status, day_rows, err) in zip(daily_dates[:last_ok + 1], results[:last_ok + 1]):
             if status != "ok":
@@ -279,8 +346,35 @@ def download_soxs_5m(start_ymd: str, end_ymd: str, retries: int = 5, use_cache: 
             raise SystemExit("[資料錯誤] 以下日期下載失敗或不完整，為避免均線/ATR 被錯誤拼接，回測中止：\n  "
                              + "\n  ".join(problems) + "\n請稍後重跑。")
 
+        if last_ok < len(daily_dates) - 1:
+            tail_start = daily_dates[last_ok + 1]
+            tail_end = daily_dates[-1]
+            last_verified_ts = max(
+                (r["ts"] for day_rows in verified_days.values() for r in day_rows),
+                default=None,
+            )
+            tail_rows, tail_err = _fetch_fapi_unarchived_5m(tail_start, tail_end, last_verified_ts=last_verified_ts)
+            if tail_rows:
+                print(
+                    f"[提示] {tail_start} ~ {tail_end} 尚未出 Binance Vision 日包，已改由 fapi.binance.com 補齊 "
+                    f"{len(tail_rows)} 根已收盤 5m K (至 {tail_rows[-1]['dt']} TPE，不寫入快取)",
+                    file=sys.stderr,
+                )
+            elif not verified_days:
+                raise SystemExit(f"[資料錯誤] {start_ymd} ~ {end_ymd} 完全沒有可用的 {SYMBOL} 5m 資料 ({tail_err})")
+            else:
+                cutoff_day = daily_dates[last_ok] if last_ok >= 0 else max(verified_days)
+                print(
+                    f"[提示] {tail_start} ~ {tail_end} 的資料 Binance Vision 尚未發布，且 fapi.binance.com 在目前環境無法取得 "
+                    f"({tail_err})，回測自動截止於 {cutoff_day}",
+                    file=sys.stderr,
+                )
+
     rows = [r for d in sorted(verified_days) for r in verified_days[d]]
+    rows.extend(tail_rows)
     rows.sort(key=lambda x: x["ts"])
+    if not rows:
+        raise SystemExit(f"[資料錯誤] {start_ymd} ~ {end_ymd} 完全沒有可用的 {SYMBOL} 5m 資料")
     gaps = [(rows[i - 1]["dt"], rows[i]["dt"]) for i in range(1, len(rows)) if rows[i]["ts"] - rows[i - 1]["ts"] != 300]
     if gaps:
         raise SystemExit(f"[資料錯誤] K 棒時間不連續 ({len(gaps)} 處)，例如：{gaps[:3]}")
@@ -387,9 +481,33 @@ def compute_indicators(rows):
         r["et_date"] = dt_et.strftime("%Y-%m-%d")
 
 
+def find_mtop_right_shoulder(rows: list, p_idx: int, i: int, p_atr: float, cfg: dict):
+    """在左峰 p_idx 與破線 K 棒 i 之間，檢查是否形成左高右低的高檔 M 頭結構；回傳 (v_idx, v_low, p2_idx, p2_high) 或 None"""
+    p_h = rows[p_idx]["high"]
+    p2_lo = max(p_idx + 4, i - cfg["mtop_max_bars_after_p2"])
+    if p2_lo >= i:
+        return None
+    best = None
+    for p2 in range(p2_lo, i):
+        p2h = rows[p2]["high"]
+        if p2h >= p_h:
+            continue
+        if not (rows[p2]["close"] >= rows[p2]["ma25"] and rows[p2]["close"] >= rows[p2]["ma30"]):
+            continue
+        v_candidates = range(p_idx + 2, p2 - 1)
+        if not v_candidates:
+            continue
+        v = min(v_candidates, key=lambda k: rows[k]["low"])
+        vl = rows[v]["low"]
+        if (p_h - vl) / p_atr >= cfg["mtop_min_drop_atr"] and (p2h - vl) / p_atr >= cfg["mtop_min_bounce_atr"]:
+            if best is None or p2h > best[3]:
+                best = (v, vl, p2, p2h)
+    return best
+
+
 def backtest_soxs(rows: list, backtest_start_dt: str = "2026-07-23 00:00", fee_rt_pct: float = 0.10,
                   fund_map: dict = None, max_risk_pct: float = 0.0):
-    """執行 SOXSUSDT 極簡穩健回測（無 3 日線濾網、純結構前高停損、零重疊持倉、含資金費率）"""
+    """執行 SOXSUSDT 雙觸發穩健回測（正盤急拉 + 盤前/正盤高檔 M 頭、純結構前高停損、零重疊持倉、含資金費率）"""
     cfg = CONFIG
     trades = []
     last_used_peak_idx = -1
@@ -412,17 +530,14 @@ def backtest_soxs(rows: list, backtest_start_dt: str = "2026-07-23 00:00", fee_r
         if r["dt"] < backtest_start_dt:
             continue
 
-        # 1. 美股正盤時段濾網（週一～週五 美東 09:30 ~ 16:00；排除 NYSE 休市日，半天市 13:00 收盤）
+        # 1. 美股工作日濾網（週一～週五，排除 NYSE 休市日，半天市 13:00 ET 收盤）
         if r["et_wd"] > 4 or r["et_date"] in NYSE_HOLIDAYS:
             continue
         close_hm = NYSE_EARLY_CLOSE.get(r["et_date"], cfg["us_close_hm"])
-        if not (cfg["us_open_hm"] <= r["et_hm"] < close_hm):
-            continue
 
-        # 2. 核心觸發：收盤同時跌破 MA25 & MA30（前一根還在之上）+ 實體黑K + MA7 下彎
+        # 2. 共同破線基礎：實體黑 K 同時收盤跌破 MA25 & MA30 + 短線 MA7 下彎
         below_both_now = (r["close"] < r["ma25"]) and (r["close"] < r["ma30"])
-        above_prev = (prev["close"] >= prev["ma25"]) or (prev["close"] >= prev["ma30"])
-        if not (below_both_now and above_prev):
+        if not below_both_now:
             continue
         if not (r["close"] < r["open"] and r["ma7"] < prev["ma7"]):
             continue
@@ -431,35 +546,75 @@ def backtest_soxs(rows: list, backtest_start_dt: str = "2026-07-23 00:00", fee_r
         if not atr or atr <= 0:
             continue
 
-        # 3. 過去 15 根 K 棒內剛創 4H 新高，且高點離綠線 MA60 >= 5.0 倍 ATR
-        win_start = max(48, i - cfg["lookback_after_high"])
+        triggered = False
         peak_idx = None
         peak_high = -1.0
-        for j in range(win_start, i + 1):
-            if rows[j]["is_new_4h_high"] and rows[j]["high"] >= peak_high:
-                peak_high = rows[j]["high"]
-                peak_idx = j
+        surge_in_atr = 0.0
+        mode_tag = ""
+        m2_idx = -1
+        m2_high = None
+        m2_dt = ""
 
-        if peak_idx is None or peak_idx == last_used_peak_idx:
-            continue
-        if peak_high < max(x["high"] for x in rows[peak_idx:i + 1]):
+        # 3A. 模式 A（正盤急拉）：美股正盤 09:30 ~ close_hm ET，15 根內創 4H 高點離 MA60 >= 5.0 ATR
+        above_prev_any = (prev["close"] >= prev["ma25"]) or (prev["close"] >= prev["ma30"])
+        if cfg["us_open_hm"] <= r["et_hm"] < close_hm and above_prev_any:
+            win_start = max(48, i - cfg["lookback_after_high"])
+            p_idx = None
+            p_high = -1.0
+            for j in range(win_start, i + 1):
+                if rows[j]["is_new_4h_high"] and rows[j]["high"] >= p_high:
+                    p_high = rows[j]["high"]
+                    p_idx = j
+
+            if p_idx is not None and p_idx != last_used_peak_idx and p_high >= max(x["high"] for x in rows[p_idx:i + 1]):
+                peak_row = rows[p_idx]
+                peak_atr = peak_row["atr14"] or atr
+                srg = (p_high - peak_row["ma60"]) / peak_atr
+                if srg >= cfg["min_surge_atr"]:
+                    # 避開「多頭排列得太漂亮（6線全多頭且高點未急拉脫離MA25）」的緩步推升通道
+                    is_full_bull_stack = (r["ma7"] > r["ma14"] > r["ma25"] > r["ma30"] > r["ma60"] > r["ma99"])
+                    peak_atr_trim = peak_row["atr14_trim"] or peak_atr
+                    peak_over_ma25_atr = (p_high - peak_row["ma25"]) / peak_atr_trim
+                    if is_full_bull_stack and peak_over_ma25_atr < cfg["min_parabolic_over_ma25_atr"]:
+                        last_used_peak_idx = p_idx
+                    else:
+                        triggered = True
+                        peak_idx, peak_high, surge_in_atr = p_idx, p_high, srg
+                        mode_tag = "正盤急拉"
+
+        # 3B. 模式 B（高檔 M 頭）：美股盤前至正盤 04:00 ~ close_hm ET，24 根內左峰創 4H 高點 + M 頭右肩破線
+        if not triggered and (cfg["mtop_et_open_hm"] <= r["et_hm"] < close_hm):
+            above_prev_both = (prev["close"] >= prev["ma25"]) and (prev["close"] >= prev["ma30"])
+            body_atr = (r["open"] - r["close"]) / atr
+            high_above_200 = (r["close"] > r["ma200"]) and (r["ma60"] > r["ma200"])
+            if above_prev_both and (r["ma7"] < r["ma14"]) and (body_atr >= cfg["mtop_min_body_atr"]) and high_above_200:
+                win_start = max(48, i - cfg["mtop_lookback"])
+                p_idx = None
+                p_high = -1.0
+                for j in range(win_start, i - 4):
+                    if rows[j]["is_new_4h_high"] and rows[j]["high"] >= p_high:
+                        p_high = rows[j]["high"]
+                        p_idx = j
+
+                if p_idx is not None and p_idx != last_used_peak_idx and p_high >= max(x["high"] for x in rows[p_idx:i + 1]):
+                    peak_row = rows[p_idx]
+                    peak_atr = peak_row["atr14"] or atr
+                    srg = (p_high - peak_row["ma60"]) / peak_atr
+                    if srg >= cfg["mtop_min_surge_atr"]:
+                        m_info = find_mtop_right_shoulder(rows, p_idx, i, peak_atr, cfg)
+                        if m_info is not None:
+                            _, _, m2_idx, m2_high = m_info
+                            m2_dt = rows[m2_idx]["dt"]
+                            triggered = True
+                            peak_idx, peak_high, surge_in_atr = p_idx, p_high, srg
+                            mode_tag = "高檔M頭"
+
+        if not triggered:
             continue
 
         peak_row = rows[peak_idx]
-        peak_atr = peak_row["atr14"] or atr
-        surge_in_atr = (peak_high - peak_row["ma60"]) / peak_atr
-        if surge_in_atr < cfg["min_surge_atr"]:
-            continue
 
-        # 4. 避開「多頭排列得太漂亮（6線全多頭且高點未急拉脫離MA25）」的緩步推升通道 (如原 #7 與 #9)
-        is_full_bull_stack = (r["ma7"] > r["ma14"] > r["ma25"] > r["ma30"] > r["ma60"] > r["ma99"])
-        peak_atr_trim = peak_row["atr14_trim"] or peak_atr
-        peak_over_ma25_atr = (peak_high - peak_row["ma25"]) / peak_atr_trim
-        if is_full_bull_stack and peak_over_ma25_atr < cfg["min_parabolic_over_ma25_atr"]:
-            last_used_peak_idx = peak_idx
-            continue
-
-        # 5. 純結構前高停損 + 50/50 動態 ATR 分批出場
+        # 4. 純結構前高停損 + 50/50 動態 ATR 分批出場
         last_used_peak_idx = peak_idx
         orig_stop = peak_high + cfg["peak_stop_buf_atr"] * atr
         if next_open:
@@ -551,8 +706,11 @@ def backtest_soxs(rows: list, backtest_start_dt: str = "2026-07-23 00:00", fee_r
 
         trades.append({
             "symbol": SYMBOL,
+            "mode": mode_tag,
             "peak_dt": peak_row["dt"],
             "peak_high": round(peak_high, 2),
+            "m2_dt": m2_dt,
+            "m2_high": round(m2_high, 2) if m2_high is not None else None,
             "surge_atr": round(surge_in_atr, 1),
             "atr": round(atr, 4),
             "atr_pct": round(r["atr_pct"], 2),
@@ -579,6 +737,7 @@ def backtest_soxs(rows: list, backtest_start_dt: str = "2026-07-23 00:00", fee_r
             "reason": f"{d1} + {d2}",
             # 供儀表板繪圖用的 K 棒索引 (對應 rows)
             "peak_idx": peak_idx,
+            "m2_idx": m2_idx,
             "signal_idx": i,
             "entry_idx": entry_idx,
             "tp1_idx": tp1_idx,
@@ -632,12 +791,12 @@ def print_report(trades: list, title: str):
         sz_pk = max(sz_pk, sz_eq)
         sz_mdd = max(sz_mdd, sz_pk - sz_eq)
 
-    print("=" * 128)
+    print("=" * 135)
     print(f"【{title}】")
     print(f"  總出手：{n} 筆 ｜ 實戰勝率：{len(wins)}/{n} ({len(wins)/n*100:.1f}%) ｜ 獲利因子 (PF)：{pf:.2f} ｜ 盈虧比：{payoff:.2f}（均賺 {avg_w:+.2f}% / 均賠 {avg_l:+.2f}%）")
     print(f"  累計淨報酬：{tot:+.2f}% ｜ 最大回撤 (MDD)：-{mdd:.2f}% ｜ 最大連虧：{max_cl} 筆 ｜ 最慘單筆潛在停損：-{worst_pot:.2f}% ｜ 資金費率：{tot_fund:+.3f}%")
     print(f"  以損定倉參考 (單筆停損上限 {CONFIG['ref_max_risk_pct']:.1f}%)：累計 {sz_tot:+.2f}% ｜ PF {sz_pf:.2f} ｜ MDD -{sz_mdd:.2f}% ｜ 最慘停損幅 -{CONFIG['ref_max_risk_pct']:.2f}%")
-    print("-" * 128)
+    print("-" * 135)
     print("  逐月表現：")
     by_m = {}
     for t in trades:
@@ -646,17 +805,24 @@ def print_report(trades: list, title: str):
         arr = by_m[ym]
         w = sum(1 for x in arr if x["net_ret_pct"] > 0)
         print(f"    {ym} | {len(arr):>2} 筆 | 勝率 {w:>2}/{len(arr):<2} ({w/len(arr)*100:5.1f}%) | 月淨利 {sum(x['net_ret_pct'] for x in arr):>+6.2f}%")
-    print("-" * 128)
-    print(f"{'#':>2} | {'進場時間 (TPE)':<16} | {'進場價':>6} | {'4H高點':>6} | {'前高停損':>6} | {'停損幅':>7} | {'乖離':>6} | {'4H最大跌':>7} | {'淨損益':>7} | {'動態分批出場明細'}")
-    print("-" * 128)
+    print("-" * 135)
+    print(f"{'#':>2} | {'模式':<4} | {'進場時間 (TPE)':<16} | {'進場價':>6} | {'4H高點':>6} | {'前高停損':>6} | {'停損幅':>7} | {'乖離':>6} | {'4H最大跌':>7} | {'淨損益':>7} | {'動態分批出場明細'}")
+    print("-" * 135)
     for idx, t in enumerate(trades, 1):
-        star = " ★10/31截圖" if t.get("signal_dt", t["entry_dt"]).startswith("2026-10-31 03:") else ""
+        sig_dt = t.get("signal_dt", t["entry_dt"])
+        ent_dt = t["entry_dt"]
+        star = ""
+        if sig_dt.startswith("2026-10-31 03:"):
+            star = " ★10/31截圖"
+        elif sig_dt.startswith("2026-12-11 17:1") or ent_dt.startswith("2026-12-11 17:2"):
+            star = " ★12/11截圖"
+        mode_lbl = "M頭 " if t.get("mode") == "高檔M頭" else "正盤"
         print(
-            f"{idx:>2} | {t['entry_dt']:<16} | {t['entry_p']:>6.2f} | "
+            f"{idx:>2} | {mode_lbl} | {t['entry_dt']:<16} | {t['entry_p']:>6.2f} | "
             f"{t['peak_high']:>6.2f} | {t['stop_p']:>6.2f} | -{t['stop_dist_pct']:>5.2f}% | {t['surge_atr']:>4.1f}AT | "
             f"-{t['drop_4h_pct']:>5.2f}% | {t['net_ret_pct']:>+6.2f}% | {t['reason']}{star}"
         )
-    print("=" * 128)
+    print("=" * 135)
 
 
 def run_backtest(start: str, end: str, fee_rt: float = 0.10, entry_mode: str = "next_open",
@@ -675,10 +841,10 @@ def run_backtest(start: str, end: str, fee_rt: float = 0.10, entry_mode: str = "
 
 
 def main():
-    yesterday_utc = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%d")
-    parser = argparse.ArgumentParser(description="SOXSUSDT 5m 起跌點狙擊 (無 3 日線極簡穩健版)")
+    today_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    parser = argparse.ArgumentParser(description="SOXSUSDT 5m 起跌點狙擊 (正盤急拉 + 高檔M頭雙觸發穩健版)")
     parser.add_argument("--start", default="2026-07-23", help="正式回測起始日 (YYYY-MM-DD)")
-    parser.add_argument("--end", default=yesterday_utc, help="正式回測結束日 (YYYY-MM-DD，預設 = 昨天 UTC，未發布的日期自動截掉)")
+    parser.add_argument("--end", default=today_utc, help="正式回測結束日 (YYYY-MM-DD，預設 = 今天 UTC，未出日包先試 fapi 補齊)")
     parser.add_argument("--fee-rt", type=float, default=0.10, help="來回手續費+滑價總成本 %% (預設 0.10%%)")
     parser.add_argument("--max-risk-pct", type=float, default=0.0,
                         help="若 > 0，啟用以損定倉：單筆部位 = min(1x, max_risk_pct / 停損距離%%)")
